@@ -55,6 +55,10 @@ type Options struct {
 	RPCToken string
 	// DefaultCWD is used when createSession names no working directory.
 	DefaultCWD string
+	// SessionsDir enables durable owned continuous sessions; empty is ephemeral.
+	// The caller must hold an exclusive lock on it before New/RestoreSessions
+	// and through Shutdown; registry loading also removes orphaned stores.
+	SessionsDir string
 	// DefaultModel and DefaultReasoning seed new chats' model picker.
 	DefaultModel     string
 	DefaultReasoning string
@@ -89,18 +93,27 @@ type session struct {
 
 	published *ahptypes.SessionSummary
 	disposed  bool
+
+	record              *sessionRecord
+	store, conversation string
+	starts              sync.WaitGroup
+	clients             []agentClient // all returned hosts, including failed/stale startups
 }
 
 // Bridge implements ahphost.Backend for zot.
 type Bridge struct {
-	host     *ahphost.Host
-	opts     Options
-	sessions map[ahphost.URI]*session
-	turnSeq  atomic.Int64
-	closing  bool
-	ctx      context.Context
-	cancel   context.CancelFunc
-	starts   sync.WaitGroup
+	host        *ahphost.Host
+	opts        Options
+	sessions    map[ahphost.URI]*session
+	turnSeq     atomic.Int64
+	closing     bool
+	ctx         context.Context
+	cancel      context.CancelFunc
+	starts      sync.WaitGroup
+	cleanups    sync.WaitGroup           // explicit deletion, including cancelled startups
+	registryDir string                   // absolute durable registry directory, under host lock
+	records     map[string]sessionRecord // includes records not yet restored
+	restoring   *sessionRecord           // only set under host.Do around CreateSession
 }
 
 // New wires a bridge into host.
@@ -260,6 +273,9 @@ func (b *Bridge) publishLocked(s *session) {
 	if st == nil || chat == nil {
 		return
 	}
+	if err := b.persistSessionLocked(s); err != nil {
+		b.logf("session %s: persist metadata: %v", s.uri, err)
+	}
 	if len(st.Chats) > 0 {
 		prev := st.Chats[0]
 		cur := chatSummaryOf(chat)
@@ -351,6 +367,12 @@ func (b *Bridge) ResolveSessionConfig(ahptypes.ResolveSessionConfigParams) ahpty
 
 // CreateSession implements ahphost.Backend.
 func (b *Bridge) CreateSession(p ahptypes.CreateSessionParams) error {
+	if b.closing {
+		return fmt.Errorf("bridge is shutting down")
+	}
+	if b.sessions[p.Channel] != nil {
+		return fmt.Errorf("session already exists: %s", p.Channel)
+	}
 	if b.opts.Endpoint != "" && (b.opts.Conversation != "" || b.opts.Workspace != "") && len(b.sessions) != 0 {
 		return ahphost.Errorf(ahptypes.ErrorCodeInvalidRequest, "This external conversation already has an AHP session; reuse it instead of creating another")
 	}
@@ -385,11 +407,18 @@ func (b *Bridge) CreateSession(p ahptypes.CreateSessionParams) error {
 	}
 
 	chatURI := ahphost.ChatURI(id)
-	created := now()
+	created, title := now(), newSessionTitle
+	if b.restoring != nil {
+		created, title = b.restoring.CreatedAt, b.restoring.Title
+	}
+	record, err := b.prepareRecordLocked(id, cwd, title, created)
+	if err != nil {
+		return fmt.Errorf("persist session %q: %w", id, err)
+	}
 	dirs := []ahphost.URI{ahphost.PathToFileURI(cwd)}
 	b.host.CreateSessionLocked(p.Channel, &ahptypes.SessionState{
 		Provider:           Provider,
-		Title:              newSessionTitle,
+		Title:              title,
 		Status:             ahptypes.SessionStatusIdle,
 		Lifecycle:          ahptypes.SessionLifecycleCreating,
 		WorkingDirectories: dirs,
@@ -398,7 +427,7 @@ func (b *Bridge) CreateSession(p ahptypes.CreateSessionParams) error {
 	})
 	chat := &ahptypes.ChatState{
 		Resource:   chatURI,
-		Title:      newSessionTitle,
+		Title:      title,
 		Status:     ahptypes.SessionStatusIdle,
 		ModifiedAt: created,
 		Origin:     &ahptypes.ChatOrigin{Value: &ahptypes.ChatUserOrigin{Kind: ahptypes.ChatOriginKindUser}},
@@ -412,7 +441,11 @@ func (b *Bridge) CreateSession(p ahptypes.CreateSessionParams) error {
 	b.host.DispatchLocked(p.Channel, act(&ahptypes.SessionChatAddedAction{Summary: chatSummaryOf(chat)}))
 	b.host.DispatchLocked(p.Channel, act(&ahptypes.SessionDefaultChatChangedAction{DefaultChat: &chatURI}))
 
-	s := &session{uri: p.Channel, chat: chatURI, changeset: ahphost.ChangesetURI(id), cwd: cwd, createdAt: created, cmds: make(chan func(), 256)}
+	s := &session{uri: p.Channel, chat: chatURI, changeset: ahphost.ChangesetURI(id), cwd: cwd, createdAt: created, cmds: make(chan func(), 256), record: record}
+	if record != nil {
+		s.store = filepath.Join(b.registryDir, "stores", record.StorageID)
+		s.conversation = record.ConversationID
+	}
 	b.host.CreateChangesetLocked(s.changeset, &ahptypes.ChangesetState{Status: ahptypes.ChangesetStatusComputing, Files: []ahptypes.ChangesetFile{}, Operations: changesetOperations()})
 	catalogue := []ahptypes.Changeset{{Label: "Session Changes", UriTemplate: s.changeset, ChangeKind: "session"}}
 	b.host.DispatchLocked(p.Channel, act(&ahptypes.SessionChangesetsChangedAction{Changesets: catalogue}))
@@ -450,7 +483,7 @@ func (b *Bridge) defaultSelection() *ahptypes.ModelSelection {
 
 // startZotLocked launches the session's zot process in the background.
 func (b *Bridge) startZotLocked(s *session, first bool) {
-	if s.starting || s.zot != nil || s.disposed {
+	if b.closing || s.starting || s.zot != nil || s.disposed {
 		return
 	}
 	s.starting = true
@@ -464,8 +497,15 @@ func (b *Bridge) startZotLocked(s *session, first bool) {
 	ctx, cancel := context.WithTimeout(b.ctx, 60*time.Second)
 	s.startupCancel = cancel
 	b.starts.Add(1)
+	s.starts.Add(1)
+	store, conversation := s.store, s.conversation
+	if store == "" && b.opts.Endpoint == "" {
+		// Ephemeral owned hosts cannot reuse an exited host's conversation.
+		conversation = ""
+	}
 	go func() {
 		defer b.starts.Done()
+		defer s.starts.Done()
 		defer cancel()
 		var baseline *fileSnapshot
 		var snapshotErr error
@@ -477,7 +517,7 @@ func (b *Bridge) startZotLocked(s *session, first bool) {
 			}
 		}
 		id, _ := ahphost.SessionID(s.uri)
-		c, err := b.openAgent(ctx, opts, id)
+		c, err := b.openAgent(ctx, opts, id, store, conversation)
 		retained := false
 		var st zotrpc.State
 		var models []zotrpc.Model
@@ -498,6 +538,16 @@ func (b *Bridge) startZotLocked(s *session, first bool) {
 			}
 		}
 		b.host.Do(func() {
+			if c != nil {
+				s.clients = append(s.clients, c)
+			}
+			if cc, ok := c.(*zotcontinuous.Client); ok && !s.disposed {
+				s.conversation = cc.ConversationID()
+				if persistErr := b.persistSessionLocked(s); persistErr != nil {
+					err = fmt.Errorf("persist conversation ID: %w", persistErr)
+					c.Close()
+				}
+			}
 			s.starting = false
 			if b.closing || s.disposed || gen != s.gen {
 				if err == nil {
@@ -548,9 +598,13 @@ func (b *Bridge) startZotLocked(s *session, first bool) {
 		})
 		if !retained && c != nil {
 			c.Close()
-			select {
-			case <-c.Done():
-			case <-time.After(5 * time.Second):
+			if store != "" {
+				<-c.Done()
+			} else {
+				select {
+				case <-c.Done():
+				case <-time.After(5 * time.Second):
+				}
 			}
 		}
 	}()
@@ -575,11 +629,16 @@ func (b *Bridge) DisposeSession(uri ahphost.URI, fromVSCode bool) error {
 	}
 	if fromVSCode {
 		// VS Code disposes every loaded session when the window's workspace
-		// folders change (microsoft/vscode#343406). Sessions live only in
-		// memory here, so keep any that has a conversation in it.
+		// folders change (microsoft/vscode#343406). Keep any session that
+		// has a conversation in it rather than treating this as explicit deletion.
 		if c := b.host.ChatLocked(s.chat); c != nil && (len(c.Turns) > 0 || c.ActiveTurn != nil) {
 			return ahphost.Errorf(ahptypes.ErrorCodeInvalidRequest,
 				"Deleting sessions with history from VS Code is disabled because VS Code can dispose sessions unintentionally; this session was kept.")
+		}
+	}
+	if s.record != nil {
+		if err := b.setRecordLocked(s.record.ID, nil); err != nil {
+			return fmt.Errorf("remove session from registry: %w", err)
 		}
 	}
 	s.disposed = true
@@ -599,11 +658,19 @@ func (b *Bridge) DisposeSession(uri ahphost.URI, fromVSCode bool) error {
 	b.host.NotifyLocked(ahphost.RootURI, "root/sessionRemoved", map[string]any{"session": uri})
 	b.bumpActiveLocked()
 	b.logf("session %s disposed", uri)
+	if s.store != "" {
+		b.cleanups.Add(1)
+		go func() {
+			defer b.cleanups.Done()
+			b.cleanupStore(s)
+		}()
+	}
 	return nil
 }
 
 // Shutdown stops owned hosts, detaches external connections, and waits briefly
-// for active connections and in-progress startups to clean up.
+// for active connections, in-progress startups and explicit store deletions.
+// Durable sessions not explicitly disposed remain available for restoration.
 func (b *Bridge) Shutdown() {
 	deadline := time.After(6 * time.Second)
 	var procs []agentClient
@@ -632,6 +699,12 @@ func (b *Bridge) Shutdown() {
 			return
 		}
 	}
+	cleaned := make(chan struct{})
+	go func() { b.cleanups.Wait(); close(cleaned) }()
+	select {
+	case <-cleaned:
+	case <-deadline:
+	}
 }
 
 // ── zot events ──────────────────────────────────────────────────────────
@@ -654,7 +727,11 @@ func (b *Bridge) eventLoop(s *session, c agentClient, gen int) {
 		s.zot = nil
 		s.draining = false
 		if s.mapper != nil {
-			b.finishTurnLocked(s, s.mapper.fail(fmt.Sprintf("zot exited unexpectedly (%v); the next message starts a new zot process without this conversation's context", c.Err())))
+			recovery := "the next message starts a new zot process without this conversation's context"
+			if s.store != "" {
+				recovery = "the next message restarts zot using this conversation's durable store"
+			}
+			b.finishTurnLocked(s, s.mapper.fail(fmt.Sprintf("zot exited unexpectedly (%v); %s", c.Err(), recovery)))
 		} else {
 			b.refreshChangesetLocked(s)
 			b.afterTurnLocked(s)

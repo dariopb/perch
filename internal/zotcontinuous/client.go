@@ -27,7 +27,10 @@ import (
 type Options struct {
 	Zot                                             zotrpc.Options
 	Endpoint, Token, TLSCA, Conversation, Workspace string
-	probe                                           bool
+	// Store keeps an owned host's data across Close; empty uses a temporary store.
+	// The socket always lives in a separate temporary runtime directory.
+	Store string
+	probe bool
 }
 
 type response struct {
@@ -56,7 +59,7 @@ type Client struct {
 	closeOnce              sync.Once
 	cmd                    *exec.Cmd
 	processDone            chan struct{}
-	store                  string
+	runtimeDir             string
 	endpoint, conversation string
 	initial                Snapshot
 	watch                  string
@@ -70,18 +73,45 @@ func Open(ctx context.Context, opts Options) (*Client, error) {
 	}
 	c := &Client{pending: map[string]chan response{}, events: make(chan zotrpc.Event, 4096), frames: make(chan json.RawMessage, 1024), done: make(chan struct{}), ownRequests: map[string]bool{}}
 	c.endpoint = opts.Endpoint
+	if opts.Endpoint != "" && opts.Store != "" {
+		return nil, errors.New("a managed store cannot be used with an external endpoint")
+	}
 	if c.endpoint == "" {
+		store := opts.Store
+		if store != "" {
+			var err error
+			store, err = filepath.Abs(store)
+			if err != nil {
+				return nil, err
+			}
+			if err := os.MkdirAll(store, 0o700); err != nil {
+				return nil, err
+			}
+			fi, err := os.Lstat(store)
+			if err != nil {
+				return nil, err
+			}
+			if !fi.IsDir() || fi.Mode()&os.ModeSymlink != 0 {
+				return nil, errors.New("managed store must be a directory, not a symlink")
+			}
+			if err := os.Chmod(store, 0o700); err != nil {
+				return nil, err
+			}
+		}
 		dir, err := os.MkdirTemp("", "zot-ahp-host-*")
 		if err != nil {
 			return nil, err
 		}
-		c.store = dir
+		c.runtimeDir = dir
+		if store == "" {
+			store = dir
+		}
 		c.endpoint = filepath.Join(dir, "host.sock")
 		bin := opts.Zot.Binary
 		if bin == "" {
 			bin = "zot"
 		}
-		args := append([]string{"continuous", "serve", "--store", dir, "--socket", c.endpoint}, opts.Zot.Args...)
+		args := append([]string{"continuous", "serve", "--store", store, "--socket", c.endpoint}, opts.Zot.Args...)
 		if opts.Zot.CWD != "" {
 			args = append(args, "--cwd", opts.Zot.CWD)
 		}
@@ -207,7 +237,7 @@ func (c *Client) stopProcess() {
 		_ = c.cmd.Process.Kill()
 		<-c.processDone
 	}
-	_ = os.RemoveAll(c.store)
+	_ = os.RemoveAll(c.runtimeDir)
 }
 
 // Close detaches external connections. Only an owned host is terminated.
@@ -403,6 +433,7 @@ func (c *Client) SetReasoning(ctx context.Context, level string) error {
 // a throwaway managed host. It never stops an externally owned host.
 func Probe(ctx context.Context, opts Options) (zotrpc.State, []zotrpc.Model, error) {
 	opts.probe = true
+	opts.Store = "" // Managed probes are always disposable.
 	c, err := Open(ctx, opts)
 	if err != nil {
 		return zotrpc.State{}, nil, err

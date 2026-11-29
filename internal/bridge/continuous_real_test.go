@@ -13,6 +13,15 @@ import (
 )
 
 func TestRealContinuousHost(t *testing.T) {
+	testRealContinuousHost(t, false)
+}
+
+func TestRealContinuousPersistentStore(t *testing.T) {
+	testRealContinuousHost(t, true)
+}
+
+func testRealContinuousHost(t *testing.T, durable bool) {
+	t.Helper()
 	bin := os.Getenv("ZOT_BIN")
 	if bin == "" {
 		t.Skip("set ZOT_BIN to test the installed continuous host protocol")
@@ -23,7 +32,11 @@ func TestRealContinuousHost(t *testing.T) {
 	if err := os.WriteFile(work+"/README.md", []byte("# hello\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	owner, err := zotcontinuous.Open(ctxT(), zotcontinuous.Options{Zot: zotrpc.Options{Binary: bin, CWD: work, Args: []string{"--provider", "openai", "--model", "gpt-4o-mini", "--base-url", llm.URL, "--no-ext", "--no-mcp", "--no-skill", "--no-context-files"}, Env: []string{"ZOT_HOME=" + t.TempDir(), "OPENAI_API_KEY=synthetic-key"}}})
+	opts := zotcontinuous.Options{Zot: zotrpc.Options{Binary: bin, CWD: work, Args: []string{"--provider", "openai", "--model", "gpt-4o-mini", "--base-url", llm.URL, "--no-ext", "--no-mcp", "--no-skill", "--no-context-files"}, Env: []string{"ZOT_HOME=" + t.TempDir(), "OPENAI_API_KEY=synthetic-key"}}}
+	if durable {
+		opts.Store = t.TempDir()
+	}
+	owner, err := zotcontinuous.Open(ctxT(), opts)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -74,8 +87,26 @@ func TestRealContinuousHost(t *testing.T) {
 	if len(attached.Initial().Entries) < 3 {
 		t.Fatal("existing history missing")
 	}
+	historyCount := len(attached.Initial().Entries)
 	attached.Close()
 	<-attached.Done()
-	// Closing the external adapter must not stop the existing host.
+	if durable {
+		opts.Conversation = owner.ConversationID()
+		oldEndpoint := owner.Endpoint()
+		owner.Close()
+		<-owner.Done()
+		if _, err := os.Stat(opts.Store); err != nil {
+			t.Fatalf("durable store removed on close: %v", err)
+		}
+		reopened, err := zotcontinuous.Open(ctxT(), opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		owner = reopened
+		if owner.Endpoint() == oldEndpoint || owner.ConversationID() != opts.Conversation || len(owner.Initial().Entries) != historyCount {
+			t.Fatalf("reopened identity/history: endpoint=%s conversation=%s entries=%d", owner.Endpoint(), owner.ConversationID(), len(owner.Initial().Entries))
+		}
+	}
+	// Both an external detach and a managed restart must allow continuation.
 	run("read README.md")
 }

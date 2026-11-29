@@ -4,8 +4,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/dariopb/zot-ahp/internal/zotrpc"
 	"github.com/microsoft/agent-host-protocol/clients/go/ahptypes"
@@ -24,12 +26,22 @@ const (
 	outcomeError
 )
 
+// Caps include pre-call progress and completed-call tombstones. Once full,
+// ignore new IDs rather than evicting tombstones and accepting late progress.
+const (
+	maxTurnTools       = 256
+	maxProgressSources = 16
+	maxProgressBytes   = 16 << 10
+)
+
 type toolCall struct {
 	name     string
 	started  bool
-	ready    bool
+	ready    bool // only a committed tool_call can make a tool ready
 	done     bool
-	progress strings.Builder
+	progress map[string]string
+	rendered string
+	running  string
 	finished string // past-tense description
 }
 
@@ -55,10 +67,11 @@ type turnMapper struct {
 	usage    ahptypes.UsageInfo
 	hasUsage bool
 
-	result   outcome
-	errMsg   string
-	activity *string
-	finished bool
+	result       outcome
+	errMsg       string
+	activity     *string
+	hostActivity string
+	finished     bool
 }
 
 func newTurnMapper(turnID string, startedAt time.Time, cwd, model string) *turnMapper {
@@ -168,6 +181,24 @@ func (m *turnMapper) setActivity(text string) []ahptypes.StateAction {
 	return []ahptypes.StateAction{act(a)}
 }
 
+// Lifecycle guesses must not replace the host's authoritative status.
+func (m *turnMapper) fallbackActivity(text string) []ahptypes.StateAction {
+	if m.hostActivity != "" {
+		return nil
+	}
+	return m.setActivity(text)
+}
+
+func (m *turnMapper) textActivity(text string) []ahptypes.StateAction {
+	switch m.hostActivity {
+	case "", "Thinking", "Responding", "Working", "Executing tools":
+		return m.setActivity(text)
+	default:
+		// Wait, approval, retry, recovery and other host blockers remain visible.
+		return nil
+	}
+}
+
 func (m *turnMapper) endPart() { m.partID = "" }
 
 // appendText streams answer or reasoning text into the current part.
@@ -175,10 +206,11 @@ func (m *turnMapper) appendText(kind ahptypes.ResponsePartKind, text string) []a
 	if text == "" {
 		return nil
 	}
-	out := m.setActivity(activityResponding)
+	status := activityResponding
 	if kind == ahptypes.ResponsePartKindReasoning {
-		out = m.setActivity(activityThinking)
+		status = activityThinking
 	}
+	out := m.textActivity(status)
 	if m.partID == "" || m.partKind != kind {
 		m.partSeq++
 		m.partID = fmt.Sprintf("%s:p%d", m.turnID, m.partSeq)
@@ -201,10 +233,13 @@ func (m *turnMapper) appendText(kind ahptypes.ResponsePartKind, text string) []a
 func (m *turnMapper) tool(id, name string) *toolCall {
 	t := m.tools[id]
 	if t == nil {
-		t = &toolCall{name: name}
+		if id == "" || len(m.tools) >= maxTurnTools {
+			return nil
+		}
+		t = &toolCall{name: name, progress: map[string]string{}}
 		m.tools[id] = t
 	}
-	if t.name == "" {
+	if t.name == "" || t.name == "tool" {
 		t.name = name
 	}
 	return t
@@ -212,7 +247,7 @@ func (m *turnMapper) tool(id, name string) *toolCall {
 
 func (m *turnMapper) startTool(id, name string) []ahptypes.StateAction {
 	t := m.tool(id, name)
-	if t.started {
+	if t == nil || t.started || t.done {
 		return nil
 	}
 	t.started = true
@@ -228,19 +263,19 @@ func (m *turnMapper) startTool(id, name string) []ahptypes.StateAction {
 func (m *turnMapper) readyTool(id, name string, args json.RawMessage) []ahptypes.StateAction {
 	out := m.startTool(id, name)
 	t := m.tools[id]
-	if t.ready {
+	if t == nil || t.ready || t.done {
 		return out
 	}
 	t.ready = true
 	running, finished := describeTool(t.name, args, m.cwd)
-	t.finished = finished
+	t.running, t.finished = running, finished
 	confirmed := ahptypes.ToolCallConfirmationReasonSetting
 	ready := &ahptypes.ChatToolCallReadyAction{
 		TurnId:            m.turnID,
 		ToolCallId:        id,
 		InvocationMessage: ahptypes.NewStringOrMarkdownPlain(running),
-		// zot has no approval flow in rpc mode: tools run as soon as the model
-		// asks, so the call goes straight to `running`.
+		// The continuous host owns execution/approval policy. The mapper
+		// projects committed calls, not an approval broker.
 		Confirmed: &confirmed,
 	}
 	if len(args) > 0 && string(args) != "null" {
@@ -248,7 +283,8 @@ func (m *turnMapper) readyTool(id, name string, args json.RawMessage) []ahptypes
 		ready.ToolInput = &ahptypes.ToolInput{Inline: &s}
 	}
 	out = append(out, act(ready))
-	return append(out, m.setActivity(running)...)
+	out = append(out, m.fallbackActivity(running)...)
+	return append(out, m.flushProgress(id, t)...)
 }
 
 func textContent(text string) []ahptypes.ToolResultContent {
@@ -274,15 +310,91 @@ func blocksText(blocks []zotrpc.ContentBlock) string {
 	return strings.Join(parts, "\n")
 }
 
+// flushProgress joins distinct sources, never individual delta chunks. The
+// projection already labels nested text; IDs are only ordering/ownership keys.
+func (m *turnMapper) flushProgress(id string, t *toolCall) []ahptypes.StateAction {
+	if !t.ready || t.done {
+		return nil
+	}
+	keys := make([]string, 0, len(t.progress))
+	for source := range t.progress {
+		keys = append(keys, source)
+	}
+	sort.Strings(keys)
+	parts := make([]string, 0, len(keys))
+	for _, source := range keys {
+		parts = append(parts, t.progress[source])
+	}
+	text := tail(strings.Join(parts, "\n"), maxProgressBytes)
+	if text == t.rendered {
+		return nil
+	}
+	t.rendered = text
+	return []ahptypes.StateAction{act(&ahptypes.ChatToolCallContentChangedAction{
+		TurnId: m.turnID, ToolCallId: id, Content: textContent(text),
+	})}
+}
+
+func (m *turnMapper) toolProgress(ev zotrpc.Event) []ahptypes.StateAction {
+	if ev.ID == "" || (ev.Text == "" && m.tools[ev.ID] == nil) {
+		return nil
+	}
+	t := m.tool(ev.ID, ev.Name)
+	if t == nil || t.done {
+		return nil
+	}
+	source := ev.ProgressSource
+	if source == "" {
+		source = ev.ID
+	}
+	if ev.Text == "" {
+		if ev.ProgressSnapshot {
+			delete(t.progress, source)
+		}
+	} else {
+		previous, exists := t.progress[source]
+		if !exists && len(t.progress) >= maxProgressSources {
+			return nil
+		}
+		text := tail(ev.Text, maxProgressBytes)
+		if !ev.ProgressSnapshot {
+			text = tail(previous+ev.Text, maxProgressBytes)
+		}
+		t.progress[source] = text
+	}
+	if !t.started && len(t.progress) == 0 {
+		delete(m.tools, ev.ID)
+		return nil
+	}
+	return m.flushProgress(ev.ID, t)
+}
+
+func (m *turnMapper) toolFallback() []ahptypes.StateAction {
+	ids := make([]string, 0)
+	for id, t := range m.tools {
+		if t.ready && !t.done {
+			ids = append(ids, id)
+		}
+	}
+	sort.Strings(ids)
+	if len(ids) > 0 {
+		return m.fallbackActivity(m.tools[ids[0]].running)
+	}
+	return m.fallbackActivity(activityThinking)
+}
+
 // handle maps one zot event.
 func (m *turnMapper) handle(ev zotrpc.Event) []ahptypes.StateAction {
 	if m.finished {
 		return nil
 	}
 	switch ev.Type {
+	case "activity":
+		m.hostActivity = ev.Text
+		return m.setActivity(ev.Text)
 	case "turn_start":
 		m.endPart()
-		return m.setActivity(activityThinking)
+		return m.fallbackActivity(activityThinking)
 	case "assistant_start":
 		m.endPart()
 		return nil
@@ -308,27 +420,18 @@ func (m *turnMapper) handle(ev zotrpc.Event) []ahptypes.StateAction {
 		}
 		return m.readyTool(ev.ID, ev.Name, ev.Args)
 	case "tool_progress":
-		t := m.tools[ev.ID]
-		if t == nil || !t.ready || t.done || ev.Text == "" {
-			return nil
-		}
-		if t.progress.Len() > 0 {
-			t.progress.WriteString("\n")
-		}
-		t.progress.WriteString(ev.Text)
-		return []ahptypes.StateAction{act(&ahptypes.ChatToolCallContentChangedAction{
-			TurnId: m.turnID, ToolCallId: ev.ID, Content: textContent(tail(t.progress.String(), 16<<10)),
-		})}
+		return m.toolProgress(ev)
 	case "tool_result":
 		if ev.ID == "" {
 			return nil
 		}
-		out := m.readyTool(ev.ID, "", nil)
 		t := m.tools[ev.ID]
-		if t.done {
-			return out
+		if t == nil || !t.ready || t.done {
+			return nil
 		}
+		var out []ahptypes.StateAction
 		t.done = true
+		t.progress, t.rendered = nil, ""
 		text := blocksText(ev.Content)
 		res := ahptypes.ToolCallResult{Success: !ev.IsError}
 		if text != "" {
@@ -347,7 +450,7 @@ func (m *turnMapper) handle(ev zotrpc.Event) []ahptypes.StateAction {
 			res.PastTenseMessage = ahptypes.NewStringOrMarkdownPlain(t.finished)
 		}
 		out = append(out, act(&ahptypes.ChatToolCallCompleteAction{TurnId: m.turnID, ToolCallId: ev.ID, Result: res}))
-		return append(out, m.setActivity(activityThinking)...)
+		return append(out, m.toolFallback()...)
 	case "usage":
 		if ev.Auxiliary {
 			return nil
@@ -400,14 +503,24 @@ func (m *turnMapper) finish() []ahptypes.StateAction {
 	m.finished = true
 	var out []ahptypes.StateAction
 	// Tool calls that never reported a result would otherwise stay running.
-	for id, t := range m.tools {
+	ids := make([]string, 0, len(m.tools))
+	for id := range m.tools {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	for _, id := range ids {
+		t := m.tools[id]
 		if t.started && !t.done {
-			out = append(out, m.readyTool(id, "", nil)...)
+			if t.finished == "" {
+				_, t.finished = describeTool(t.name, nil, m.cwd)
+			}
 			res := ahptypes.ToolCallResult{Success: false, PastTenseMessage: ahptypes.NewStringOrMarkdownPlain(t.finished + " (interrupted)")}
 			out = append(out, act(&ahptypes.ChatToolCallCompleteAction{TurnId: m.turnID, ToolCallId: id, Result: res}))
 			t.done = true
 		}
 	}
+	m.tools = nil
+	m.hostActivity = ""
 	// Nothing is happening once the turn is over.
 	out = append(out, m.setActivity("")...)
 	duration := time.Since(m.startedAt).Milliseconds()
@@ -448,8 +561,18 @@ func displayName(tool string) string {
 		return "Bash"
 	case "glob":
 		return "Glob"
+	case "subagent":
+		return "Subagent"
+	case "web_search":
+		return "Web Search"
+	case "fetch_webpage":
+		return "Fetch Webpage"
+	case "skill":
+		return "Skill"
+	case "handoff":
+		return "Handoff"
 	}
-	return tool
+	return statusText(tool)
 }
 
 // describeTool returns the running and finished descriptions of a call.
@@ -458,7 +581,7 @@ func describeTool(tool string, args json.RawMessage, cwd string) (string, string
 	_ = json.Unmarshal(args, &a)
 	str := func(k string) string {
 		if v, ok := a[k].(string); ok {
-			return v
+			return statusText(v)
 		}
 		return ""
 	}
@@ -471,9 +594,25 @@ func describeTool(tool string, args json.RawMessage, cwd string) (string, string
 		}
 		return p
 	}
+	num := func(k string) string {
+		if v, ok := a[k].(float64); ok {
+			return fmt.Sprintf("%g", v)
+		}
+		return ""
+	}
 	switch tool {
 	case "read":
 		if p := rel(str("path")); p != "" {
+			var detail []string
+			if v := num("offset"); v != "" {
+				detail = append(detail, "offset "+v)
+			}
+			if v := num("limit"); v != "" {
+				detail = append(detail, "limit "+v)
+			}
+			if len(detail) > 0 {
+				p += " (" + strings.Join(detail, ", ") + ")"
+			}
 			return "Reading " + p, "Read " + p
 		}
 	case "write":
@@ -484,20 +623,55 @@ func describeTool(tool string, args json.RawMessage, cwd string) (string, string
 		if p := rel(str("path")); p != "" {
 			return "Editing " + p, "Edited " + p
 		}
-	case "bash":
+	case "bash", "powershell":
 		if c := firstLine(str("command")); c != "" {
 			c = truncate(c, 80)
 			return "Running `" + c + "`", "Ran `" + c + "`"
 		}
 	case "glob":
 		if p := str("pattern"); p != "" {
+			if dir := rel(str("path")); dir != "" {
+				p += " in " + dir
+			}
 			return "Finding " + p, "Found " + p
 		}
+	case "subagent":
+		if task := str("task"); task != "" {
+			return "Delegating: " + task, "Delegated: " + task
+		}
+	case "web_search":
+		if query := str("query"); query != "" {
+			return "Searching web: " + query, "Searched web: " + query
+		}
+	case "fetch_webpage":
+		if url := str("url"); url != "" {
+			return "Fetching " + url, "Fetched " + url
+		}
+	case "skill":
+		if name := str("name"); name != "" {
+			return "Loading skill " + name, "Loaded skill " + name
+		}
+	case "handoff":
+		return "Handing off context", "Handed off context"
 	}
+	tool = statusText(tool)
 	if tool == "" {
 		tool = "tool"
 	}
 	return "Running " + tool, "Ran " + tool
+}
+
+// Only concise, printable metadata goes into status; never edit/write bodies,
+// handoff notes, raw JSON or full multi-line task prompts.
+func statusText(s string) string {
+	s = firstLine(s)
+	s = strings.Map(func(r rune) rune {
+		if r < 32 || r == 127 {
+			return ' '
+		}
+		return r
+	}, s)
+	return truncate(s, 120)
 }
 
 func firstLine(s string) string {
@@ -520,5 +694,10 @@ func tail(s string, n int) string {
 	if len(s) <= n {
 		return s
 	}
-	return "…" + s[len(s)-n:]
+	// The ellipsis counts toward the byte cap; do not split UTF-8 runes.
+	start := len(s) - (n - len("…"))
+	for start < len(s) && !utf8.RuneStart(s[start]) {
+		start++
+	}
+	return "…" + s[start:]
 }

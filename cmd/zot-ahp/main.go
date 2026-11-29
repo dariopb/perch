@@ -236,6 +236,17 @@ func run(ctx context.Context, cfg config) error {
 	if st.Token != nil && !cfg.noToken {
 		token = *st.Token
 	}
+	// Keep durable sessions alongside settings, including when ZOT_AHP_DIR
+	// overrides the application's private directory. External hosts are untouched.
+	sessionsDir := ""
+	if endpoint == "" {
+		sessionsDir = filepath.Join(filepath.Dir(path), "sessions")
+		unlock, err := lockSessions(sessionsDir)
+		if err != nil {
+			return err
+		}
+		defer unlock() // Runs after bridge shutdown.
+	}
 	zopts := zotrpc.Options{Binary: cfg.zot, CWD: cwd, Args: cfg.zotArgs}
 	probeCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
 	state, models, probeErr := zotcontinuous.Probe(probeCtx, zotcontinuous.Options{Zot: zopts, Endpoint: endpoint, Token: endpointToken, TLSCA: tlsCA, Conversation: cfg.conversation})
@@ -257,7 +268,7 @@ func run(ctx context.Context, cfg config) error {
 	if reasoning == "" {
 		reasoning = "off"
 	}
-	b := bridge.New(h, bridge.Options{AgentName: cfg.agentName, Zot: zopts, Endpoint: endpoint, EndpointToken: endpointToken, EndpointTokenFile: tokenFile, EndpointTLSCA: tlsCA, Conversation: cfg.conversation, Workspace: cfg.workspace, DefaultCWD: cwd, DefaultModel: state.Model, DefaultReasoning: reasoning, Logf: logger.Printf})
+	b := bridge.New(h, bridge.Options{AgentName: cfg.agentName, SessionsDir: sessionsDir, Zot: zopts, Endpoint: endpoint, EndpointToken: endpointToken, EndpointTokenFile: tokenFile, EndpointTLSCA: tlsCA, Conversation: cfg.conversation, Workspace: cfg.workspace, DefaultCWD: cwd, DefaultModel: state.Model, DefaultReasoning: reasoning, Logf: logger.Printf})
 	defer b.Shutdown()
 	srv := &ahphost.WebSocketServer{Host: h, Token: token}
 	addr := net.JoinHostPort(st.Host, strconv.Itoa(st.Port))
@@ -278,20 +289,27 @@ func run(ctx context.Context, cfg config) error {
 	fmt.Fprintf(os.Stderr, "Management API: http://%s/api (same connection token; Bearer authentication recommended)\n", ln.Addr().String())
 	fmt.Fprintln(os.Stderr, "In VS Code: Chat: Open Agents Window → Agents: Add Remote Agent Host... → paste the URL above.")
 	if endpoint == "" {
-		logger.Printf("managed mode: starting an initial session for TUI attachment; additional sessions get their own private continuous hosts")
+		logger.Printf("managed mode: persistent sessions in %s; each session owns its continuous host", sessionsDir)
 	} else {
 		logger.Printf("external mode: attaching to %s; bridge shutdown only detaches", endpoint)
 	}
-	// Create a discoverable session even before an AHP client connects. The
-	// startup probe is temporary and cannot be used as a TUI endpoint.
-	var createErr error
-	h.Do(func() {
-		createErr = b.CreateSession(ahptypes.CreateSessionParams{Channel: ahphost.SessionURI("initial")})
-	})
-	if createErr != nil {
-		return fmt.Errorf("create initial session: %w", createErr)
+	restored, err := b.RestoreSessions()
+	if err != nil {
+		return fmt.Errorf("restore sessions (saved data retained): %w", err)
 	}
-	logger.Printf("initial session: open it in VS Code to share the TUI conversation; run the attachment command on this machine")
+	if restored == 0 {
+		// The startup probe is temporary and cannot be used as a TUI endpoint.
+		var createErr error
+		h.Do(func() {
+			createErr = b.CreateSession(ahptypes.CreateSessionParams{Channel: ahphost.SessionURI("initial")})
+		})
+		if createErr != nil {
+			return fmt.Errorf("create initial session: %w", createErr)
+		}
+		logger.Printf("initial session: open it in VS Code to share the TUI conversation; run the attachment command on this machine")
+	} else {
+		logger.Printf("restored %d sessions; open them in VS Code or run their printed TUI attachment commands", restored)
+	}
 	if token == "" && st.Host != "127.0.0.1" && st.Host != "localhost" && st.Host != "::1" {
 		logger.Printf("warning: listening on %s without a token; anyone who can reach it can run zot as you", st.Host)
 	}

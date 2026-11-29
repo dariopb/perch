@@ -52,6 +52,11 @@ type Snapshot struct {
 	Queue        []json.RawMessage
 	Chain        *json.RawMessage
 	Partial      *Partial
+	Run          *Run
+	Tasks        []Task
+	Approvals    []Approval
+	Recovery     *Recovery
+	Progress     []ToolProgress
 	More         bool
 }
 type operation struct {
@@ -67,10 +72,9 @@ type commit struct {
 type projector struct {
 	text, identity string
 	reasoningBytes int64
-	progress       map[string]string
 }
 
-func newProjector() *projector { return &projector{progress: map[string]string{}} }
+func newProjector() *projector { return &projector{} }
 func (p *projector) partial(part Partial) []zotrpc.Event {
 	if part.Final {
 		return nil
@@ -207,12 +211,20 @@ func (c *Client) History() []zotrpc.Event {
 	} else if c.initial.Partial != nil {
 		out = append(out, p.partial(*c.initial.Partial)...)
 	}
+	a := newActivityState(c.initial, c.initial.Conversation.ID)
+	out = append(out, newProgressState().snapshot(c.initial, a)...)
+	out = append(out, a.events()...)
 	return out
 }
 
 func (c *Client) projectLoop(snap Snapshot) {
 	defer close(c.events)
 	p := newProjector()
+	a := newActivityState(snap, c.conversation)
+	progress := newProgressState()
+	// History() rendered activity and progress too. Seed dedupe, don't emit.
+	_ = progress.snapshot(snap, a)
+	_ = a.events()
 	// History() rendered this prefix before live events are applied.
 	if snap.Partial != nil && snap.Chain != nil {
 		_ = p.partial(*snap.Partial)
@@ -278,11 +290,10 @@ func (c *Client) projectLoop(snap Snapshot) {
 			if op.Delete || !strings.HasPrefix(op.Key, "submission/") {
 				continue
 			}
-			var sub struct {
-				ID        string
-				RequestID string `json:"request_id"`
+			var sub submission
+			if json.Unmarshal(op.Value, &sub) != nil || sub.ConversationID != c.conversation {
+				continue
 			}
-			_ = json.Unmarshal(op.Value, &sub)
 			c.mu.Lock()
 			ours := c.ownRequests[sub.RequestID]
 			if ours {
@@ -293,7 +304,10 @@ func (c *Client) projectLoop(snap Snapshot) {
 				own[sub.ID] = true
 			}
 		}
+		previousChain := a.chain
+		a.fold(cm.Operations)
 		var entries []Entry
+		var partials []Partial
 		settled := false
 		stop := "end_turn"
 		for _, op := range cm.Operations {
@@ -315,23 +329,7 @@ func (c *Client) projectLoop(snap Snapshot) {
 			case op.Key == "partial/"+c.conversation && !op.Delete:
 				var part Partial
 				if json.Unmarshal(op.Value, &part) == nil {
-					emit(p.partial(part))
-				}
-			case strings.HasPrefix(op.Key, "progress/") && !op.Delete:
-				var progress struct {
-					CallID string `json:"call_id"`
-					Text   string
-				}
-				if json.Unmarshal(op.Value, &progress) == nil && progress.CallID != "" {
-					prev := p.progress[progress.CallID]
-					delta := progress.Text
-					if strings.HasPrefix(delta, prev) {
-						delta = delta[len(prev):]
-					}
-					p.progress[progress.CallID] = progress.Text
-					if delta != "" {
-						emit([]zotrpc.Event{{Type: "tool_progress", ID: progress.CallID, Text: delta}})
-					}
+					partials = append(partials, part)
 				}
 			case strings.HasPrefix(op.Key, "usage/"+c.conversation+"/") && !op.Delete:
 				var usage struct {
@@ -346,8 +344,22 @@ func (c *Client) projectLoop(snap Snapshot) {
 					emit([]zotrpc.Event{{Type: "usage", Input: usage.Usage.Input, Output: usage.Usage.Output, CacheRead: usage.Usage.CacheRead}})
 				}
 			case strings.HasPrefix(op.Key, "submission/") && !op.Delete:
-				var sub struct{ State string }
-				_ = json.Unmarshal(op.Value, &sub)
+				var sub submission
+				if json.Unmarshal(op.Value, &sub) != nil || sub.ConversationID != c.conversation {
+					continue
+				}
+				// Only submissions answered by this chain determine its stop.
+				belongs := false
+				if previousChain != nil {
+					for _, id := range previousChain.Submissions {
+						if id == sub.ID {
+							belongs = true
+						}
+					}
+				}
+				if !belongs {
+					continue
+				}
 				if sub.State == "aborted" {
 					stop = "aborted"
 				}
@@ -356,7 +368,27 @@ func (c *Client) projectLoop(snap Snapshot) {
 				}
 			}
 		}
+		// Keep entries in sorted chronological order. Inject progress once before
+		// the first result; progress for later calls is buffered by the mapper
+		// until those calls are committed. Reset commits suppress progress.
+		hasReset := false
 		for _, e := range entries {
+			if e.Type == "reset" {
+				hasReset = true
+			}
+		}
+		progressEmitted := false
+		emitProgress := func() {
+			if !hasReset && !progressEmitted {
+				emit(progress.operations(cm.Operations, a))
+				progressEmitted = true
+			}
+		}
+		reset := false
+		for _, e := range entries {
+			if e.Type == "tool_result" {
+				emitProgress()
+			}
 			if e.Type == "user" && own[e.SubmissionID] {
 				delete(own, e.SubmissionID)
 				continue
@@ -364,10 +396,31 @@ func (c *Client) projectLoop(snap Snapshot) {
 			if e.Type == "reset" {
 				emit([]zotrpc.Event{{Type: "history_reset"}})
 				p = newProjector()
+				reset = true
 				continue
+			}
+			if e.Type == "assistant" && !reset {
+				for _, part := range partials {
+					emit(p.partial(part))
+				}
+				partials = nil
 			}
 			emit(p.entry(e))
 		}
+		if !reset {
+			for _, part := range partials {
+				emit(p.partial(part))
+			}
+		}
+		emitProgress()
+		emit(progress.prune(a))
+		if settled || reset {
+			emit(progress.clear())
+			a.settle()
+			own = map[string]bool{}
+		}
+		// Derive once from the final atomic state, never transient key order.
+		emit(a.events())
 		if settled {
 			emit([]zotrpc.Event{{Type: "turn_end", Stop: stop}, {Type: "done"}})
 			p = newProjector()

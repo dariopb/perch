@@ -9,6 +9,7 @@ require github.com/microsoft/agent-host-protocol/clients/go v1.1.0
 require (
 	github.com/labstack/echo/v4 v4.13.3
 	github.com/urfave/cli/v3 v3.14.0
+	golang.org/x/sys v0.28.0
 )
 
 require (
@@ -19,6 +20,5 @@ require (
 	github.com/valyala/fasttemplate v1.2.2 // indirect
 	golang.org/x/crypto v0.31.0 // indirect
 	golang.org/x/net v0.33.0 // indirect
-	golang.org/x/sys v0.28.0 // indirect
 	golang.org/x/text v0.21.0 // indirect
 )

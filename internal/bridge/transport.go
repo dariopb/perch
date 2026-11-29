@@ -26,18 +26,34 @@ type agentClient interface {
 	Close()
 }
 
-func (b *Bridge) openAgent(ctx context.Context, opts zotrpc.Options, id string) (agentClient, error) {
+func (b *Bridge) openAgent(ctx context.Context, opts zotrpc.Options, id, store, conversation string) (agentClient, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	if b.opts.LegacyRPC {
-		return zotrpc.Start(opts)
+		c, err := zotrpc.Start(opts)
+		if err != nil {
+			return nil, err
+		}
+		return c, nil
 	}
 	workspace := b.opts.Workspace
 	if workspace == "" {
 		workspace = "ahp-" + id
 	}
-	return zotcontinuous.Open(ctx, zotcontinuous.Options{Zot: opts, Endpoint: b.opts.Endpoint, Token: b.opts.EndpointToken, TLSCA: b.opts.EndpointTLSCA, Conversation: b.opts.Conversation, Workspace: workspace})
+	if conversation == "" {
+		conversation = b.opts.Conversation
+	}
+	if store != "" {
+		if err := privateDir(store); err != nil {
+			return nil, err
+		}
+	}
+	c, err := zotcontinuous.Open(ctx, zotcontinuous.Options{Zot: opts, Endpoint: b.opts.Endpoint, Token: b.opts.EndpointToken, TLSCA: b.opts.EndpointTLSCA, Conversation: conversation, Workspace: workspace, Store: store})
+	if err != nil {
+		return nil, err
+	}
+	return c, nil
 }
 
 func shellQuote(s string) string { return "'" + strings.ReplaceAll(s, "'", "'\"'\"'") + "'" }

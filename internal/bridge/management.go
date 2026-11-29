@@ -46,7 +46,8 @@ func (b *Bridge) managementSessionLocked(s *session) ManagedSession {
 		Lifecycle: b.host.SessionLocked(s.uri).Lifecycle, CWD: s.cwd,
 		CreatedAt: s.createdAt, ModifiedAt: sum.ModifiedAt,
 		Managed: b.opts.Endpoint == "", Starting: s.starting,
-		Connections: ManagedConnections{AHP: b.host.ConnectionCountLocked(s.uri, s.chat, s.changeset)},
+		ConversationID: s.conversation,
+		Connections:    ManagedConnections{AHP: b.host.ConnectionCountLocked(s.uri, s.chat, s.changeset)},
 	}
 	m.Model, m.Capabilities = b.currentModelLocked(s)
 	m.Reasoning = s.reasoning

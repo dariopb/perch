@@ -35,6 +35,14 @@ type Event struct {
 	Args json.RawMessage `json:"args,omitempty"`
 	Text string          `json:"text,omitempty"`
 
+	// Continuous tool_progress replaces the latest bounded contribution, rather
+	// than appending a delta. Empty Text clears that source. ID is the parent
+	// call when nested; ProgressSource identifies the original call/task.
+	ProgressSnapshot bool   `json:"progress_snapshot,omitempty"`
+	ProgressSource   string `json:"progress_source,omitempty"`
+
+	// activity uses Text as a descriptive status; empty Text clears it.
+
 	// tool_result
 	IsError bool `json:"is_error,omitempty"`
 	// tool_result, user_message, assistant_message

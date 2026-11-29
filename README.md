@@ -91,8 +91,18 @@ so you get a TUI attachment command **without connecting VS Code or creating a c
 This session is listed in VS Code; open it to share the TUI's conversation. Creating a different
 session creates a separate conversation and host.
 
-Each AHP session starts its own continuous host with a private temporary store and socket.
-When it is ready, the bridge prints a **copyable TUI attachment command to stderr**, including
+Each AHP session starts its own continuous host with a private **persistent store** under
+`<settings-directory>/sessions/stores/<storage-id>/` and a temporary runtime socket. On Linux,
+that defaults to `~/.config/zot-ahp/sessions/`; `ZOT_AHP_DIR` overrides the settings directory
+and therefore the session directory too. The private `sessions.json` registry maps stable AHP
+session IDs to their working directories, titles, creation timestamps and zot conversations.
+A directory lock prevents two managed bridges from using the same session directory.
+
+On restart, saved sessions are restored automatically instead of creating another initial
+session. Zot supplies the conversation history and running model configuration. If a saved
+working directory cannot be resolved, startup reports an error and leaves the saved data
+intact; restore that directory before retrying. Stores that fail to open also remain intact.
+When a host is ready, the bridge prints a **copyable TUI attachment command to stderr**, including
 that session's exact conversation ID and working directory. The complete command appears on
 its own line, without the log prefix, so you can run it from any directory:
 
@@ -104,11 +114,17 @@ Run this command on the machine running `zot-ahp`: the Unix socket is local, not
 WebSocket URL. The temporary startup model-probe socket is closed and is not an attachment endpoint.
 
 The TUI and AHP see the same conversation, including prompts submitted by the other view.
-Closing the TUI only detaches it. Disposing the AHP session stops its owned host; shutting down
-the bridge stops all owned hosts and removes their temporary stores. On Linux, a parent-death
-signal also kills an owned host if the bridge is abruptly killed. Other Unix platforms currently
-only guarantee cleanup on orderly shutdown. A crash can leave orphaned temporary directories;
-managed stores are never recovered on bridge restart.
+Closing the TUI only detaches it. Shutting down the bridge stops owned hosts but **preserves
+the registry and stores**. Explicitly deleting a session removes its registry entry, stops its
+host and then deletes its persistent store. If deletion is interrupted by a crash, the next
+startup cleans up unreferenced managed store directories. The temporary startup model probe
+is always disposable.
+
+On Linux, a parent-death signal also kills an owned host if the bridge is abruptly killed.
+Other Unix platforms currently only guarantee process cleanup on orderly shutdown. A crash
+can leave orphaned temporary runtime directories. Runtime socket paths change after restart;
+use the newly printed TUI attachment commands. Active work is interrupted when an owned host
+stops; persistence does not keep its process running.
 
 ### Management HTTP API
 
@@ -199,7 +215,7 @@ curl -X POST -H "Authorization: Bearer $TOKEN" http://127.0.0.1:34791/api/sessio
 
 **Stopping is destructive in managed mode:** it removes the session from AHP,
 interrupts active work, stops the owned host and asynchronously removes its
-temporary store; attached TUIs disconnect. A 204 means disposal was accepted,
+persistent store; attached TUIs disconnect. A 204 means disposal was accepted,
 not that subprocess cleanup has finished. In external mode it only disconnects
 the bridge; the external host, conversation and other clients remain alive.
 Missing sessions return 404. The API has the same trust requirements as AHP:
@@ -293,7 +309,8 @@ file writes does not prevent zot's own tools from changing files or executing co
 | Committed user entry from another client | host-authored `chat/turnStarted` |
 | Live/committed partials | `chat/responsePart`, `chat/delta` / `chat/reasoning` without replaying overlapping suffixes |
 | Committed assistant tool calls | `chat/toolCallStart` / `chat/toolCallReady` |
-| Tool progress/results | `chat/toolCallContentChanged` / `chat/toolCallComplete` |
+| Task-scoped tool progress/results | `chat/toolCallContentChanged` / `chat/toolCallComplete`; nested progress stays on the parent tool card |
+| Run/task/approval/recovery state | `chat/activityChanged`: queued, thinking, executing tools, waiting, retrying, approval, subagent and recovery status |
 | Usage ledger entries | `chat/usage` (running total for the turn) |
 | Chain settlement | `chat/turnComplete`, `chat/turnCancelled` or `chat/error` |
 | `chat/turnCancelled` (client) | `conversation.abort`; completion is observed before starting another prompt |
@@ -304,6 +321,22 @@ The adapter speaks newline-delimited `{id, method, params}` frames, not subproce
 It loads the newest 1000 history entries on initial attachment and watches committed changes,
 with optional RAM previews for streaming. Dropped watches resume from their durable revision;
 expired cursors and disconnected hosts are reported rather than silently retrying submissions.
+
+Activity is derived from committed host state, not guessed from a lack of output. Approval,
+retry and recovery waits remain visible even if text arrives; the bridge only reports these
+states and does not make approval or recovery decisions. Tool cards include concise paths,
+commands, read ranges, search queries or delegation summaries when arguments expose them.
+
+Live tool progress uses bounded, per-source snapshots: repeated updates and rolling tails do
+not duplicate output, and nested calls update their parent's card without creating orphan
+child cards. Early progress is buffered until its committed tool call is ready. Progress is
+restricted to tasks belonging to the session's conversation. Completed results replace live
+progress, and settlement clears activity. Active attachment snapshots restore available
+progress and activity as well as conversation history.
+
+This improves AHP presentation without modifying zot. The continuous protocol still does not
+provide standalone-style token-by-token tool-argument previews; tool cards appear when calls
+are committed. Rendering and whether tool details are expanded remain up to the AHP client.
 
 Every action goes through the official AHP reducers (`ahp.ApplyActionTo*`), so the host's state
 is exactly what a conforming client rebuilds.
@@ -435,17 +468,18 @@ The following workarounds match pi-ahp's and apply when the client identifies as
 
 - `session/titleChanged` sent on the chat channel is applied to the session.
 - `disposeSession` is refused for sessions that have history. VS Code disposes every loaded
-  session when a window's workspace folders change, and sessions here live only in memory.
+  session when a window's workspace folders change; this must not destroy its saved store.
 
 ## Limitations
 
-- **AHP sessions live in memory.** Restarting the bridge loses its AHP sessions and managed
-  stores. External host conversations persist independently and can be attached again. Initial
-  history import is limited to the newest 1000 entries. A managed host crash starts a fresh
-  host on the next prompt without its earlier runtime context (AHP history remains visible).
-  A disconnected external host is contacted again on the next prompt; missed history during
-  that disconnection is not imported into the existing AHP chat. Recreate the AHP session to
-  load a fresh host snapshot.
+- **Restoration is not an exact AHP snapshot.** Managed sessions retain identity, title,
+  creation time and zot conversation data, but history import is limited to the newest 1000
+  entries. Replayed AHP turn IDs/timestamps are regenerated. Drafts, bridge-local deferred
+  work, connections and changeset baselines are not persisted; changesets get a new baseline
+  on restoration. A managed host crash restarts against its saved conversation on the next
+  prompt. Missed history during a host disconnection is not imported into an existing AHP
+  chat; restart the bridge to load a fresh managed snapshot. External conversations persist
+  independently and can be attached again, but their AHP catalogue is not saved by the bridge.
 - One chat per session. Forks, side chats and `createChat` aren't advertised.
 - Tool approval decisions are owned by the continuous host; the bridge does not forward them.
 - The bridge currently sends steering messages as later turns, ahead of ordinary queued messages,
@@ -492,9 +526,13 @@ The tests drive the host with Microsoft's official AHP Go client
 with the official reducers and check that it matches a fresh host snapshot. They cover:
 
 - streaming, tool calls and usage
+- live task activity, approval/retry waits, early and nested tool progress, cumulative snapshot
+  replacement, conversation isolation and terminal cleanup over the AHP WebSocket
 - cancelling a turn, then sending another straight away
 - queued messages
 - provider errors, and zot crashing then recovering
+- persistent managed sessions across bridge restarts, stable session identity and conversation
+  history/model restoration, explicit store deletion, startup orphan cleanup and directory locking
 - rejecting invalid client actions
 - reconnect replay and the snapshot fallback
 - the VS Code workarounds
