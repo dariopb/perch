@@ -1,0 +1,524 @@
+package bridge
+
+import (
+	"encoding/json"
+	"fmt"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/dariopb/zot-ahp/internal/zotrpc"
+	"github.com/microsoft/agent-host-protocol/clients/go/ahptypes"
+)
+
+const (
+	activityThinking   = "Thinking"
+	activityResponding = "Responding"
+)
+
+type outcome int
+
+const (
+	outcomeComplete outcome = iota
+	outcomeCancelled
+	outcomeError
+)
+
+type toolCall struct {
+	name     string
+	started  bool
+	ready    bool
+	done     bool
+	progress strings.Builder
+	finished string // past-tense description
+}
+
+// turnMapper translates one AHP turn's worth of zot events into chat
+// actions. One zot `prompt` (from `prompt` until `done`) is one AHP turn,
+// however many model calls and tool calls it contains.
+//
+// zot streams answer text with no part identity, so the mapper opens a new
+// markdown (or reasoning) part whenever the kind of content changes or a tool
+// call intervenes, and appends to it otherwise. `chat/delta` only appends to
+// an existing part, so parts are created lazily with their first chunk.
+type turnMapper struct {
+	turnID    string
+	startedAt time.Time
+	cwd       string
+	model     string
+
+	partSeq  int
+	partID   string
+	partKind ahptypes.ResponsePartKind
+
+	tools    map[string]*toolCall
+	usage    ahptypes.UsageInfo
+	hasUsage bool
+
+	result   outcome
+	errMsg   string
+	activity *string
+	finished bool
+}
+
+func newTurnMapper(turnID string, startedAt time.Time, cwd, model string) *turnMapper {
+	return &turnMapper{turnID: turnID, startedAt: startedAt, cwd: cwd, model: model, tools: map[string]*toolCall{}}
+}
+
+func act(v any) ahptypes.StateAction {
+	// Every action struct pointer satisfies StateAction's marker interface.
+	switch a := v.(type) {
+	case *ahptypes.ChatResponsePartAction:
+		a.Type = ahptypes.ActionTypeChatResponsePart
+		return ahptypes.StateAction{Value: a}
+	case *ahptypes.ChatDeltaAction:
+		a.Type = ahptypes.ActionTypeChatDelta
+		return ahptypes.StateAction{Value: a}
+	case *ahptypes.ChatReasoningAction:
+		a.Type = ahptypes.ActionTypeChatReasoning
+		return ahptypes.StateAction{Value: a}
+	case *ahptypes.ChatToolCallStartAction:
+		a.Type = ahptypes.ActionTypeChatToolCallStart
+		return ahptypes.StateAction{Value: a}
+	case *ahptypes.ChatToolCallDeltaAction:
+		a.Type = ahptypes.ActionTypeChatToolCallDelta
+		return ahptypes.StateAction{Value: a}
+	case *ahptypes.ChatToolCallReadyAction:
+		a.Type = ahptypes.ActionTypeChatToolCallReady
+		return ahptypes.StateAction{Value: a}
+	case *ahptypes.ChatToolCallContentChangedAction:
+		a.Type = ahptypes.ActionTypeChatToolCallContentChanged
+		return ahptypes.StateAction{Value: a}
+	case *ahptypes.ChatToolCallCompleteAction:
+		a.Type = ahptypes.ActionTypeChatToolCallComplete
+		return ahptypes.StateAction{Value: a}
+	case *ahptypes.ChatUsageAction:
+		a.Type = ahptypes.ActionTypeChatUsage
+		return ahptypes.StateAction{Value: a}
+	case *ahptypes.ChatActivityChangedAction:
+		a.Type = ahptypes.ActionTypeChatActivityChanged
+		return ahptypes.StateAction{Value: a}
+	case *ahptypes.ChatTurnCompleteAction:
+		a.Type = ahptypes.ActionTypeChatTurnComplete
+		return ahptypes.StateAction{Value: a}
+	case *ahptypes.ChatTurnCancelledAction:
+		a.Type = ahptypes.ActionTypeChatTurnCancelled
+		return ahptypes.StateAction{Value: a}
+	case *ahptypes.ChatErrorAction:
+		a.Type = ahptypes.ActionTypeChatError
+		return ahptypes.StateAction{Value: a}
+	case *ahptypes.ChatTurnStartedAction:
+		a.Type = ahptypes.ActionTypeChatTurnStarted
+		return ahptypes.StateAction{Value: a}
+	case *ahptypes.ChatPendingMessageRemovedAction:
+		a.Type = ahptypes.ActionTypeChatPendingMessageRemoved
+		return ahptypes.StateAction{Value: a}
+	case *ahptypes.ChatDraftChangedAction:
+		a.Type = ahptypes.ActionTypeChatDraftChanged
+		return ahptypes.StateAction{Value: a}
+	case *ahptypes.SessionReadyAction:
+		a.Type = ahptypes.ActionTypeSessionReady
+		return ahptypes.StateAction{Value: a}
+	case *ahptypes.SessionCreationFailedAction:
+		a.Type = ahptypes.ActionTypeSessionCreationFailed
+		return ahptypes.StateAction{Value: a}
+	case *ahptypes.SessionChatAddedAction:
+		a.Type = ahptypes.ActionTypeSessionChatAdded
+		return ahptypes.StateAction{Value: a}
+	case *ahptypes.SessionChatUpdatedAction:
+		a.Type = ahptypes.ActionTypeSessionChatUpdated
+		return ahptypes.StateAction{Value: a}
+	case *ahptypes.SessionDefaultChatChangedAction:
+		a.Type = ahptypes.ActionTypeSessionDefaultChatChanged
+		return ahptypes.StateAction{Value: a}
+	case *ahptypes.SessionTitleChangedAction:
+		a.Type = ahptypes.ActionTypeSessionTitleChanged
+		return ahptypes.StateAction{Value: a}
+	case *ahptypes.RootActiveSessionsChangedAction:
+		a.Type = ahptypes.ActionTypeRootActiveSessionsChanged
+		return ahptypes.StateAction{Value: a}
+	case *ahptypes.SessionChangesetsChangedAction:
+		a.Type = ahptypes.ActionTypeSessionChangesetsChanged
+		return ahptypes.StateAction{Value: a}
+	case *ahptypes.ChatChangesetsChangedAction:
+		a.Type = ahptypes.ActionTypeChatChangesetsChanged
+		return ahptypes.StateAction{Value: a}
+	case *ahptypes.ChangesetStatusChangedAction:
+		a.Type = ahptypes.ActionTypeChangesetStatusChanged
+		return ahptypes.StateAction{Value: a}
+	case *ahptypes.ChangesetContentChangedAction:
+		a.Type = ahptypes.ActionTypeChangesetContentChanged
+		return ahptypes.StateAction{Value: a}
+	}
+	panic(fmt.Sprintf("bridge: unsupported action %T", v))
+}
+
+func (m *turnMapper) setActivity(text string) []ahptypes.StateAction {
+	if (m.activity == nil && text == "") || (m.activity != nil && *m.activity == text) {
+		return nil
+	}
+	a := &ahptypes.ChatActivityChangedAction{}
+	if text == "" {
+		m.activity = nil
+	} else {
+		t := text
+		m.activity = &t
+		a.Activity = &t
+	}
+	return []ahptypes.StateAction{act(a)}
+}
+
+func (m *turnMapper) endPart() { m.partID = "" }
+
+// appendText streams answer or reasoning text into the current part.
+func (m *turnMapper) appendText(kind ahptypes.ResponsePartKind, text string) []ahptypes.StateAction {
+	if text == "" {
+		return nil
+	}
+	out := m.setActivity(activityResponding)
+	if kind == ahptypes.ResponsePartKindReasoning {
+		out = m.setActivity(activityThinking)
+	}
+	if m.partID == "" || m.partKind != kind {
+		m.partSeq++
+		m.partID = fmt.Sprintf("%s:p%d", m.turnID, m.partSeq)
+		m.partKind = kind
+		var part ahptypes.ResponsePart
+		if kind == ahptypes.ResponsePartKindReasoning {
+			started := time.Now().UTC().Format(time.RFC3339Nano)
+			part.Value = &ahptypes.ReasoningResponsePart{Kind: kind, Id: m.partID, Content: text, StartedAt: &started}
+		} else {
+			part.Value = &ahptypes.MarkdownResponsePart{Kind: kind, Id: m.partID, Content: text}
+		}
+		return append(out, act(&ahptypes.ChatResponsePartAction{TurnId: m.turnID, Part: part}))
+	}
+	if kind == ahptypes.ResponsePartKindReasoning {
+		return append(out, act(&ahptypes.ChatReasoningAction{TurnId: m.turnID, PartId: m.partID, Content: text}))
+	}
+	return append(out, act(&ahptypes.ChatDeltaAction{TurnId: m.turnID, PartId: m.partID, Content: text}))
+}
+
+func (m *turnMapper) tool(id, name string) *toolCall {
+	t := m.tools[id]
+	if t == nil {
+		t = &toolCall{name: name}
+		m.tools[id] = t
+	}
+	if t.name == "" {
+		t.name = name
+	}
+	return t
+}
+
+func (m *turnMapper) startTool(id, name string) []ahptypes.StateAction {
+	t := m.tool(id, name)
+	if t.started {
+		return nil
+	}
+	t.started = true
+	m.endPart()
+	if t.name == "" {
+		t.name = "tool"
+	}
+	return []ahptypes.StateAction{act(&ahptypes.ChatToolCallStartAction{
+		TurnId: m.turnID, ToolCallId: id, ToolName: t.name, DisplayName: displayName(t.name),
+	})}
+}
+
+func (m *turnMapper) readyTool(id, name string, args json.RawMessage) []ahptypes.StateAction {
+	out := m.startTool(id, name)
+	t := m.tools[id]
+	if t.ready {
+		return out
+	}
+	t.ready = true
+	running, finished := describeTool(t.name, args, m.cwd)
+	t.finished = finished
+	confirmed := ahptypes.ToolCallConfirmationReasonSetting
+	ready := &ahptypes.ChatToolCallReadyAction{
+		TurnId:            m.turnID,
+		ToolCallId:        id,
+		InvocationMessage: ahptypes.NewStringOrMarkdownPlain(running),
+		// zot has no approval flow in rpc mode: tools run as soon as the model
+		// asks, so the call goes straight to `running`.
+		Confirmed: &confirmed,
+	}
+	if len(args) > 0 && string(args) != "null" {
+		s := string(args)
+		ready.ToolInput = &ahptypes.ToolInput{Inline: &s}
+	}
+	out = append(out, act(ready))
+	return append(out, m.setActivity(running)...)
+}
+
+func textContent(text string) []ahptypes.ToolResultContent {
+	return []ahptypes.ToolResultContent{{Value: &ahptypes.ToolResultTextContent{Type: ahptypes.ToolResultContentTypeText, Text: text}}}
+}
+
+func blocksText(blocks []zotrpc.ContentBlock) string {
+	var parts []string
+	for _, b := range blocks {
+		switch b.Type {
+		case "text":
+			if b.Text != "" {
+				parts = append(parts, b.Text)
+			}
+		case "image":
+			parts = append(parts, fmt.Sprintf("[image %s, %d bytes]", b.MimeType, b.Bytes))
+		case "tool_result":
+			if t := blocksText(b.Content); t != "" {
+				parts = append(parts, t)
+			}
+		}
+	}
+	return strings.Join(parts, "\n")
+}
+
+// handle maps one zot event.
+func (m *turnMapper) handle(ev zotrpc.Event) []ahptypes.StateAction {
+	if m.finished {
+		return nil
+	}
+	switch ev.Type {
+	case "turn_start":
+		m.endPart()
+		return m.setActivity(activityThinking)
+	case "assistant_start":
+		m.endPart()
+		return nil
+	case "text_delta":
+		return m.appendText(ahptypes.ResponsePartKindMarkdown, ev.Delta)
+	case "reasoning_delta":
+		return m.appendText(ahptypes.ResponsePartKindReasoning, ev.Delta)
+	case "tool_use_start":
+		if ev.ID == "" {
+			return nil
+		}
+		return m.startTool(ev.ID, ev.Name)
+	case "tool_use_args":
+		t := m.tools[ev.ID]
+		if t == nil || !t.started || t.ready || ev.Delta == "" {
+			return nil
+		}
+		d := ev.Delta
+		return []ahptypes.StateAction{act(&ahptypes.ChatToolCallDeltaAction{TurnId: m.turnID, ToolCallId: ev.ID, Content: &d})}
+	case "tool_call":
+		if ev.ID == "" {
+			return nil
+		}
+		return m.readyTool(ev.ID, ev.Name, ev.Args)
+	case "tool_progress":
+		t := m.tools[ev.ID]
+		if t == nil || !t.ready || t.done || ev.Text == "" {
+			return nil
+		}
+		if t.progress.Len() > 0 {
+			t.progress.WriteString("\n")
+		}
+		t.progress.WriteString(ev.Text)
+		return []ahptypes.StateAction{act(&ahptypes.ChatToolCallContentChangedAction{
+			TurnId: m.turnID, ToolCallId: ev.ID, Content: textContent(tail(t.progress.String(), 16<<10)),
+		})}
+	case "tool_result":
+		if ev.ID == "" {
+			return nil
+		}
+		out := m.readyTool(ev.ID, "", nil)
+		t := m.tools[ev.ID]
+		if t.done {
+			return out
+		}
+		t.done = true
+		text := blocksText(ev.Content)
+		res := ahptypes.ToolCallResult{Success: !ev.IsError}
+		if text != "" {
+			res.Content = textContent(text)
+		}
+		if ev.IsError {
+			res.PastTenseMessage = ahptypes.NewStringOrMarkdownPlain(t.finished + " failed")
+			msg := firstLine(text)
+			if msg == "" {
+				msg = t.name + " failed"
+			}
+			raw, _ := json.Marshal(map[string]string{"message": msg})
+			r := json.RawMessage(raw)
+			res.Error = &r
+		} else {
+			res.PastTenseMessage = ahptypes.NewStringOrMarkdownPlain(t.finished)
+		}
+		out = append(out, act(&ahptypes.ChatToolCallCompleteAction{TurnId: m.turnID, ToolCallId: ev.ID, Result: res}))
+		return append(out, m.setActivity(activityThinking)...)
+	case "usage":
+		if ev.Auxiliary {
+			return nil
+		}
+		// AHP's chat/usage replaces the turn's usage, so report the running
+		// total of every model call in this turn.
+		m.hasUsage = true
+		add := func(p **int64, v int64) {
+			if *p == nil {
+				*p = new(int64)
+			}
+			**p += v
+		}
+		add(&m.usage.InputTokens, ev.Input)
+		add(&m.usage.OutputTokens, ev.Output)
+		add(&m.usage.CacheReadTokens, ev.CacheRead)
+		if m.model != "" {
+			model := m.model
+			m.usage.Model = &model
+		}
+		u := m.usage
+		return []ahptypes.StateAction{act(&ahptypes.ChatUsageAction{TurnId: m.turnID, Usage: u})}
+	case "turn_end":
+		switch ev.Stop {
+		case "aborted":
+			m.result = outcomeCancelled
+		case "error":
+			m.result = outcomeError
+			if ev.Error != "" {
+				m.errMsg = ev.Error
+			}
+		}
+		m.endPart()
+		return nil
+	case "error":
+		if ev.Message != "" {
+			m.result = outcomeError
+			m.errMsg = ev.Message
+		}
+		return nil
+	}
+	return nil
+}
+
+// finish closes the turn. Called on zot's `done`, or when the process dies.
+func (m *turnMapper) finish() []ahptypes.StateAction {
+	if m.finished {
+		return nil
+	}
+	m.finished = true
+	var out []ahptypes.StateAction
+	// Tool calls that never reported a result would otherwise stay running.
+	for id, t := range m.tools {
+		if t.started && !t.done {
+			out = append(out, m.readyTool(id, "", nil)...)
+			res := ahptypes.ToolCallResult{Success: false, PastTenseMessage: ahptypes.NewStringOrMarkdownPlain(t.finished + " (interrupted)")}
+			out = append(out, act(&ahptypes.ChatToolCallCompleteAction{TurnId: m.turnID, ToolCallId: id, Result: res}))
+			t.done = true
+		}
+	}
+	// Nothing is happening once the turn is over.
+	out = append(out, m.setActivity("")...)
+	duration := time.Since(m.startedAt).Milliseconds()
+	switch m.result {
+	case outcomeCancelled:
+		return append(out, act(&ahptypes.ChatTurnCancelledAction{TurnId: m.turnID, Duration: duration}))
+	case outcomeError:
+		msg := m.errMsg
+		if msg == "" {
+			msg = "The zot run failed"
+		}
+		return append(out, act(&ahptypes.ChatErrorAction{TurnId: m.turnID, Duration: duration, Part: ahptypes.ErrorResponsePart{
+			Kind:  ahptypes.ResponsePartKindError,
+			Error: ahptypes.ErrorInfo{ErrorType: "agentRunFailed", Message: msg},
+		}}))
+	}
+	return append(out, act(&ahptypes.ChatTurnCompleteAction{TurnId: m.turnID, Duration: duration}))
+}
+
+// fail closes the turn with an error, whatever zot reported so far.
+func (m *turnMapper) fail(msg string) []ahptypes.StateAction {
+	m.result = outcomeError
+	m.errMsg = msg
+	return m.finish()
+}
+
+// ── Tool descriptions ───────────────────────────────────────────────────
+
+func displayName(tool string) string {
+	switch tool {
+	case "read":
+		return "Read"
+	case "write":
+		return "Write"
+	case "edit":
+		return "Edit"
+	case "bash":
+		return "Bash"
+	case "glob":
+		return "Glob"
+	}
+	return tool
+}
+
+// describeTool returns the running and finished descriptions of a call.
+func describeTool(tool string, args json.RawMessage, cwd string) (string, string) {
+	var a map[string]any
+	_ = json.Unmarshal(args, &a)
+	str := func(k string) string {
+		if v, ok := a[k].(string); ok {
+			return v
+		}
+		return ""
+	}
+	rel := func(p string) string {
+		if p == "" || cwd == "" || !filepath.IsAbs(p) {
+			return p
+		}
+		if r, err := filepath.Rel(cwd, p); err == nil && !strings.HasPrefix(r, "..") {
+			return r
+		}
+		return p
+	}
+	switch tool {
+	case "read":
+		if p := rel(str("path")); p != "" {
+			return "Reading " + p, "Read " + p
+		}
+	case "write":
+		if p := rel(str("path")); p != "" {
+			return "Writing " + p, "Wrote " + p
+		}
+	case "edit":
+		if p := rel(str("path")); p != "" {
+			return "Editing " + p, "Edited " + p
+		}
+	case "bash":
+		if c := firstLine(str("command")); c != "" {
+			c = truncate(c, 80)
+			return "Running `" + c + "`", "Ran `" + c + "`"
+		}
+	case "glob":
+		if p := str("pattern"); p != "" {
+			return "Finding " + p, "Found " + p
+		}
+	}
+	if tool == "" {
+		tool = "tool"
+	}
+	return "Running " + tool, "Ran " + tool
+}
+
+func firstLine(s string) string {
+	s = strings.TrimSpace(s)
+	if i := strings.IndexByte(s, '\n'); i >= 0 {
+		return strings.TrimSpace(s[:i])
+	}
+	return s
+}
+
+func truncate(s string, n int) string {
+	r := []rune(s)
+	if len(r) <= n {
+		return s
+	}
+	return string(r[:n-1]) + "…"
+}
+
+func tail(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	return "…" + s[len(s)-n:]
+}
