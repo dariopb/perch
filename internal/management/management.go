@@ -65,6 +65,8 @@ func New(backend Backend, ws http.Handler, token string) http.Handler {
 		}
 		return c.JSON(http.StatusOK, session)
 	})
+	e.PUT("/api/sessions/:id/config", configurationHandler(backend))
+	e.PATCH("/api/sessions/:id/config", configurationHandler(backend))
 	stop := func(c echo.Context) error {
 		if !backend.StopManagementSession(c.Param("id")) {
 			return echo.ErrNotFound
@@ -75,7 +77,7 @@ func New(backend Backend, ws http.Handler, token string) http.Handler {
 	e.POST("/api/sessions/:id/stop", stop)
 	// Override Echo's automatic OPTIONS response: unsupported methods must
 	// return JSON errors rather than an implicit preflight success.
-	for _, path := range []string{"/api", "/api/", "/api/sessions", "/api/sessions/:id", "/api/sessions/:id/stop"} {
+	for _, path := range []string{"/api", "/api/", "/api/sessions", "/api/sessions/:id", "/api/sessions/:id/stop", "/api/sessions/:id/config"} {
 		e.OPTIONS(path, func(c echo.Context) error { return echo.ErrMethodNotAllowed })
 	}
 

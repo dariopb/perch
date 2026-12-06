@@ -18,8 +18,10 @@ type Task struct {
 	Owner          string          `json:"owner"`
 	Background     bool            `json:"background"`
 	State          string          `json:"state"`
+	Outcome        string          `json:"outcome"`
 	Phase          string          `json:"phase"`
 	Input          json.RawMessage `json:"input"`
+	Result         json.RawMessage `json:"result"`
 	Checkpoint     json.RawMessage `json:"checkpoint"`
 	WaitOn         []string        `json:"wait_on"`
 	WaitApproval   string          `json:"wait_approval"`
@@ -63,7 +65,11 @@ type chain struct {
 }
 type toolMetadata struct {
 	CallID string `json:"call_id"`
+	RunID  string `json:"run_id"`
 	Name   string `json:"name"`
+	Args   struct {
+		Key string `json:"key"`
+	} `json:"args"`
 }
 type taskCheckpoint struct {
 	Subagent   string `json:"subagent"`
@@ -79,10 +85,11 @@ type activityState struct {
 	approvals    map[string]Approval
 	submissions  map[string]submission
 	text         string
+	toolStates   map[string]string
 }
 
 func newActivityState(s Snapshot, conversation string) *activityState {
-	a := &activityState{conversation: conversation, tasks: map[string]Task{}, approvals: map[string]Approval{}, submissions: map[string]submission{}}
+	a := &activityState{conversation: conversation, tasks: map[string]Task{}, approvals: map[string]Approval{}, submissions: map[string]submission{}, toolStates: map[string]string{}}
 	if s.Chain != nil {
 		var ch chain
 		if json.Unmarshal(*s.Chain, &ch) == nil {

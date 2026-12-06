@@ -129,6 +129,8 @@ type Host struct {
 	backend Backend
 
 	seq int64
+	// Snapshot replacements cannot be reconstructed from older action replay.
+	snapshotFloor int64
 	// replay is a ring buffer of committed envelopes. They are stored as
 	// JSON because reducers keep pointers from actions (a response part is
 	// appended to state as-is and later deltas grow it in place).
@@ -136,12 +138,13 @@ type Host struct {
 	head   int
 	filled bool
 
-	root        *ahptypes.RootState
-	sessions    map[URI]*ahptypes.SessionState
-	chats       map[URI]*ahptypes.ChatState
-	changesets  map[URI]*ahptypes.ChangesetState
-	contents    map[URI]map[URI]storedContent // immutable temporary files, owned by a changeset
-	contentDirs map[URI]string
+	root             *ahptypes.RootState
+	sessions         map[URI]*ahptypes.SessionState
+	chats            map[URI]*ahptypes.ChatState
+	changesets       map[URI]*ahptypes.ChangesetState
+	contents         map[URI]map[URI]storedContent // immutable temporary files, owned by a changeset
+	contentDirs      map[URI]string
+	messageResources map[URI]messageResource
 
 	conns        map[*Conn]struct{}
 	knownClients map[string]bool
@@ -160,16 +163,17 @@ func New(opts Options, agents []ahptypes.AgentInfo) *Host {
 	}
 	zero := int64(0)
 	return &Host{
-		opts:         opts,
-		replay:       make([]replayEntry, opts.ReplayCapacity),
-		root:         &ahptypes.RootState{Agents: agents, ActiveSessions: &zero},
-		sessions:     map[URI]*ahptypes.SessionState{},
-		chats:        map[URI]*ahptypes.ChatState{},
-		changesets:   map[URI]*ahptypes.ChangesetState{},
-		contents:     map[URI]map[URI]storedContent{},
-		contentDirs:  map[URI]string{},
-		conns:        map[*Conn]struct{}{},
-		knownClients: map[string]bool{},
+		opts:             opts,
+		replay:           make([]replayEntry, opts.ReplayCapacity),
+		root:             &ahptypes.RootState{Agents: agents, ActiveSessions: &zero},
+		sessions:         map[URI]*ahptypes.SessionState{},
+		chats:            map[URI]*ahptypes.ChatState{},
+		changesets:       map[URI]*ahptypes.ChangesetState{},
+		contents:         map[URI]map[URI]storedContent{},
+		contentDirs:      map[URI]string{},
+		messageResources: map[URI]messageResource{},
+		conns:            map[*Conn]struct{}{},
+		knownClients:     map[string]bool{},
 	}
 }
 
@@ -215,6 +219,18 @@ func (h *Host) CreateChatLocked(uri URI, state *ahptypes.ChatState) {
 	h.chats[uri] = state
 }
 
+// PublishChatSnapshotLocked installs a rebuilt chat without replaying its
+// history as live deltas. Existing subscribers receive a replacement snapshot;
+// reconnects from before this boundary must resnapshot rather than replay.
+func (h *Host) PublishChatSnapshotLocked(uri URI, state *ahptypes.ChatState) {
+	h.chats[uri] = state
+	h.seq++
+	h.snapshotFloor = h.seq
+	if snap, err := h.snapshotLocked(uri); err == nil {
+		h.NotifyLocked(uri, "channel/snapshot", map[string]any{"snapshot": snap})
+	}
+}
+
 // CreateChangesetLocked registers a changeset channel.
 func (h *Host) CreateChangesetLocked(uri URI, state *ahptypes.ChangesetState) {
 	h.changesets[uri] = state
@@ -226,6 +242,7 @@ func (h *Host) CreateChangesetLocked(uri URI, state *ahptypes.ChangesetState) {
 func (h *Host) DeleteChannelLocked(uri URI) {
 	delete(h.sessions, uri)
 	delete(h.chats, uri)
+	h.pruneMessageResourcesLocked()
 	delete(h.changesets, uri)
 	h.releaseContentsLocked(uri)
 	for c := range h.conns {
@@ -364,7 +381,7 @@ func (h *Host) broadcastLocked(channel URI, method string, params any) {
 
 // canReplayFromLocked reports whether every action after seq is still buffered.
 func (h *Host) canReplayFromLocked(seq int64) bool {
-	if seq > h.seq || seq < 0 {
+	if seq > h.seq || seq < h.snapshotFloor || seq < 0 {
 		return false
 	}
 	if !h.filled {

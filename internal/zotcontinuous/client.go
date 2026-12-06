@@ -30,7 +30,13 @@ type Options struct {
 	// Store keeps an owned host's data across Close; empty uses a temporary store.
 	// The socket always lives in a separate temporary runtime directory.
 	Store string
-	probe bool
+	// ParallelTools is an explicit conversation policy; nil preserves the host
+	// setting. The bridge sets it for managed sessions only.
+	ParallelTools *bool
+	// MessageStoreDir stores bridge-only attachment metadata, not zot runtime
+	// records. External attachments require a stable explicit directory.
+	MessageStoreDir string
+	probe           bool
 }
 
 type response struct {
@@ -55,6 +61,7 @@ type Client struct {
 	err                    error
 	events                 chan zotrpc.Event
 	frames                 chan json.RawMessage
+	historyRequests        chan Snapshot
 	done                   chan struct{}
 	closeOnce              sync.Once
 	cmd                    *exec.Cmd
@@ -64,6 +71,8 @@ type Client struct {
 	initial                Snapshot
 	watch                  string
 	ownRequests            map[string]bool
+	parallelTools          *bool
+	messages               *messageStore
 }
 
 // Open either connects to an external endpoint or starts a private, owned host.
@@ -71,8 +80,12 @@ func Open(ctx context.Context, opts Options) (*Client, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	c := &Client{pending: map[string]chan response{}, events: make(chan zotrpc.Event, 4096), frames: make(chan json.RawMessage, 1024), done: make(chan struct{}), ownRequests: map[string]bool{}}
+	c := &Client{pending: map[string]chan response{}, events: make(chan zotrpc.Event, 4096), frames: make(chan json.RawMessage, 1024), historyRequests: make(chan Snapshot, 8), done: make(chan struct{}), ownRequests: map[string]bool{}}
 	c.endpoint = opts.Endpoint
+	if opts.ParallelTools != nil && !opts.probe {
+		value := *opts.ParallelTools
+		c.parallelTools = &value
+	}
 	if opts.Endpoint != "" && opts.Store != "" {
 		return nil, errors.New("a managed store cannot be used with an external endpoint")
 	}
@@ -168,6 +181,15 @@ func Open(ctx context.Context, opts Options) (*Client, error) {
 			return fail(err)
 		}
 	}
+	messageDir := opts.MessageStoreDir
+	if messageDir == "" && c.cmd != nil {
+		if opts.Store != "" {
+			messageDir = filepath.Join(opts.Store, "ahp-messages")
+		} else {
+			messageDir = filepath.Join(c.runtimeDir, "ahp-messages")
+		}
+	}
+	c.messages = newMessageStore(messageDir)
 	c.conversation = opts.Conversation
 	if opts.probe && opts.Endpoint != "" && c.conversation == "" {
 		go c.projectLoop(Snapshot{})
@@ -193,6 +215,21 @@ func Open(ctx context.Context, opts Options) (*Client, error) {
 	}
 	snap, err := c.snapshot(ctx)
 	if err != nil {
+		return fail(err)
+	}
+	if c.parallelTools != nil && snap.Chain == nil {
+		if err := c.applyParallelTools(ctx, snap); err != nil {
+			return fail(err)
+		}
+		snap, err = c.snapshot(ctx)
+		if err != nil {
+			return fail(err)
+		}
+	}
+	if err := c.prepareHistory(ctx, &snap); err != nil {
+		return fail(err)
+	}
+	if err := c.hydrateMessages(ctx, &snap); err != nil {
 		return fail(err)
 	}
 	c.initial = snap
@@ -365,7 +402,7 @@ func (c *Client) snapshot(ctx context.Context) (Snapshot, error) {
 }
 func (c *Client) GetState(ctx context.Context) (zotrpc.State, error) {
 	s, err := c.snapshot(ctx)
-	st := zotrpc.State{Provider: s.Conversation.Config.Provider, Model: s.Conversation.Config.Model, Reasoning: s.Conversation.Config.Reasoning, MessageCount: len(s.Entries), Busy: s.Chain != nil || len(s.Queue) != 0}
+	st := zotrpc.State{Provider: s.Conversation.Config.Provider, Model: s.Conversation.Config.Model, Reasoning: s.Conversation.Config.Reasoning, Revision: s.Conversation.Revision, MessageCount: len(s.Entries), Busy: s.Chain != nil || len(s.Queue) != 0}
 	return st, err
 }
 func (c *Client) GetModels(ctx context.Context) ([]zotrpc.Model, error) {
@@ -387,20 +424,47 @@ func (c *Client) GetModels(ctx context.Context) ([]zotrpc.Model, error) {
 	return res.Models, err
 }
 func (c *Client) Prompt(ctx context.Context, message string, images []zotrpc.Image) error {
-	buf := make([]byte, 16)
-	if _, err := rand.Read(buf); err != nil {
+	return c.submitMessage(ctx, message, images, "")
+}
+
+// PromptPrepared uses the already durable AHP message identity; history never
+// calls this method. Admission deduplication stays owned by the zot host.
+func (c *Client) PromptPrepared(ctx context.Context, message string, images []zotrpc.Image, id string) error {
+	if _, ok, err := c.messages.byRequest(c.conversation, id); err != nil || !ok {
+		return errMessageMetadata
+	}
+	return c.submitMessage(ctx, message, images, id)
+}
+func (c *Client) submitMessage(ctx context.Context, message string, images []zotrpc.Image, id string) error {
+	if err := c.ensureParallelTools(ctx); err != nil {
 		return err
 	}
-	id := "zot-ahp-" + hex.EncodeToString(buf)
+	if id == "" {
+		buf := make([]byte, 16)
+		if _, err := rand.Read(buf); err != nil {
+			return err
+		}
+		id = "zot-ahp-" + hex.EncodeToString(buf)
+	}
 	c.mu.Lock()
 	c.ownRequests[id] = true
 	c.mu.Unlock()
-	_, err := c.call(ctx, "conversation.submit", map[string]any{"id": c.conversation, "content": message, "images": images, "request_id": id, "when_busy": "reject"})
+	data, err := c.call(ctx, "conversation.submit", map[string]any{"id": c.conversation, "content": message, "images": images, "request_id": id, "when_busy": "reject"})
 	var rejection *ProtocolError
 	if errors.As(err, &rejection) && rejection.Code != "" {
 		c.mu.Lock()
 		delete(c.ownRequests, id)
 		c.mu.Unlock()
+		switch rejection.Code {
+		case "busy", "bad_request", "unauthorized", "forbidden", "not_found", "unsupported", "queue_full":
+			_ = c.messages.discardUnadmitted(c.conversation, id)
+		}
+	}
+	if err == nil {
+		var sub struct{ ID string }
+		if json.Unmarshal(data, &sub) == nil && sub.ID != "" {
+			_ = c.messages.bind(c.conversation, id, sub.ID)
+		}
 	}
 	// An unknown admission outcome is never automatically retried.
 	return err

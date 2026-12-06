@@ -27,15 +27,28 @@ func (c *Config) UnmarshalJSON(raw []byte) error {
 }
 
 type Conversation struct {
-	ID, Title string
-	Revision  uint64
-	Config    Config
+	ID, Title     string
+	Revision      uint64
+	EntrySequence uint64 `json:"entry_sequence"`
+	Config        Config
+	Owner         *struct {
+		ConversationID string `json:"conversation_id"`
+		ID             string `json:"id"`
+	} `json:"owner,omitempty"`
 }
 type Entry struct {
-	ID, Type, Content string
-	SubmissionID      string `json:"submission_id"`
-	Message           json.RawMessage
-	Time              time.Time
+	ID, Type, Content  string
+	SubmissionID       string `json:"submission_id"`
+	ConversationID     string `json:"conversation_id"`
+	Message            json.RawMessage
+	Images             []zotrpc.Image                    `json:"images,omitempty"`
+	RecoveredMessage   json.RawMessage                   `json:"-"`
+	RecoveredResources map[string]zotrpc.MessageResource `json:"-"`
+	RecoveredTurnID    string                            `json:"-"`
+	Sequence           uint64                            `json:"-"`
+	Archived           bool                              `json:"-"`
+	ArchiveReset       uint64                            `json:"-"`
+	Time               time.Time
 }
 type Partial struct {
 	RunID           string `json:"run_id"`
@@ -46,18 +59,22 @@ type Partial struct {
 	Final           bool
 }
 type Snapshot struct {
-	Revision     uint64
-	Conversation Conversation
-	Entries      []Entry
-	Queue        []json.RawMessage
-	Chain        *json.RawMessage
-	Partial      *Partial
-	Run          *Run
-	Tasks        []Task
-	Approvals    []Approval
-	Recovery     *Recovery
-	Progress     []ToolProgress
-	More         bool
+	Revision        uint64
+	Conversation    Conversation
+	Entries         []Entry
+	Queue           []json.RawMessage
+	Chain           *json.RawMessage
+	Partial         *Partial
+	Run             *Run
+	Tasks           []Task
+	Approvals       []Approval
+	Recovery        *Recovery
+	Progress        []ToolProgress
+	Usage           *usageTotals
+	More            bool
+	HistoryBefore   uint64 `json:"-"`
+	HistoryFloor    uint64 `json:"-"`
+	IncludeArchived bool   `json:"-"`
 }
 type operation struct {
 	Key    string
@@ -110,6 +127,7 @@ func decodeBlocks(raw json.RawMessage) []zotrpc.ContentBlock {
 	for _, b := range msg.Content {
 		var v struct {
 			Type, Text, ID, Name, CallID, MimeType string
+			Summary                                string
 			Args, Arguments                        json.RawMessage
 			IsError                                bool   `json:"is_error"`
 			Call                                   string `json:"call_id"`
@@ -133,6 +151,8 @@ func decodeBlocks(raw json.RawMessage) []zotrpc.ContentBlock {
 				}
 			}
 			block = zotrpc.ContentBlock{Type: "tool_result", CallID: v.Call, IsError: v.IsError, Content: v.Content}
+		case v.Summary != "":
+			block = zotrpc.ContentBlock{Type: "reasoning", Text: v.Summary}
 		case v.Mime != "":
 			block = zotrpc.ContentBlock{Type: "image", MimeType: v.Mime}
 		}
@@ -144,7 +164,7 @@ func (p *projector) entry(e Entry) []zotrpc.Event {
 	var out []zotrpc.Event
 	switch e.Type {
 	case "user", "steer", "continue":
-		out = append(out, zotrpc.Event{Type: "user_message", Message: e.Content})
+		out = append(out, userEntryEvent(e))
 	case "assistant":
 		blocks := decodeBlocks(e.Message)
 		var text strings.Builder
@@ -162,6 +182,9 @@ func (p *projector) entry(e Entry) []zotrpc.Event {
 			out = append(out, zotrpc.Event{Type: "assistant_start"}, zotrpc.Event{Type: "text_delta", Delta: final})
 		}
 		for _, block := range blocks {
+			if block.Type == "reasoning" && p.reasoningBytes == 0 {
+				out = append(out, zotrpc.Event{Type: "reasoning_delta", Delta: block.Text})
+			}
 			if block.Type == "tool_call" {
 				out = append(out, zotrpc.Event{Type: "tool_call", ID: block.ID, Name: block.Name, Args: block.Args})
 			}
@@ -177,6 +200,9 @@ func (p *projector) entry(e Entry) []zotrpc.Event {
 	return out
 }
 
+// ProjectHistory projects a fetched page without opening a host or admitting work.
+func ProjectHistory(s Snapshot) []zotrpc.Event { return (&Client{initial: s}).History() }
+
 // History projects the latest bounded history page, without resubmitting it.
 func (c *Client) History() []zotrpc.Event {
 	p := newProjector()
@@ -184,16 +210,27 @@ func (c *Client) History() []zotrpc.Event {
 	active := false
 	entries := c.initial.Entries
 	for i, e := range entries {
-		if e.Type == "reset" {
+		if e.Type == "reset" && !c.initial.IncludeArchived {
 			entries = c.initial.Entries[i+1:]
 		}
 	}
 	for _, e := range entries {
+		if e.ConversationID == "" {
+			e.ConversationID = c.initial.Conversation.ID
+		}
 		if e.Type == "user" && active {
 			out = append(out, zotrpc.Event{Type: "done"})
 			active = false
 		}
 		if e.Type == "reset" {
+			if c.initial.IncludeArchived {
+				if active {
+					out = append(out, zotrpc.Event{Type: "done"})
+				}
+				active = false
+				p = newProjector()
+				continue
+			}
 			out = append(out, zotrpc.Event{Type: "history_reset"})
 			active = false
 			p = newProjector()
@@ -212,8 +249,23 @@ func (c *Client) History() []zotrpc.Event {
 		out = append(out, p.partial(*c.initial.Partial)...)
 	}
 	a := newActivityState(c.initial, c.initial.Conversation.ID)
+	suffixStart := len(out)
+	// The snapshot exposes lifetime root totals, not per-run ledger rows. Do
+	// not misattribute past turns' tokens to the restored active turn.
+	if a.active() && c.initial.Usage != nil {
+		out = append(out, zotrpc.Event{Type: "usage", UsageID: "history/root", UsageIncomplete: true})
+	}
 	out = append(out, newProgressState().snapshot(c.initial, a)...)
+	out = append(out, a.toolEvents()...)
 	out = append(out, a.events()...)
+	if a.chain != nil {
+		for i := suffixStart; i < len(out); i++ {
+			out[i].RunID = a.chain.RunID
+		}
+	}
+	if c.initial.Usage != nil {
+		out = append(out, zotrpc.Event{Type: "accounting", Accounting: c.initial.Usage.accounting()})
+	}
 	return out
 }
 
@@ -225,6 +277,11 @@ func (c *Client) projectLoop(snap Snapshot) {
 	// History() rendered activity and progress too. Seed dedupe, don't emit.
 	_ = progress.snapshot(snap, a)
 	_ = a.events()
+	_ = a.toolEvents()
+	totals := usageTotals{}
+	if snap.Usage != nil {
+		totals = *snap.Usage
+	}
 	// History() rendered this prefix before live events are applied.
 	if snap.Partial != nil && snap.Chain != nil {
 		_ = p.partial(*snap.Partial)
@@ -233,6 +290,9 @@ func (c *Client) projectLoop(snap Snapshot) {
 	own := map[string]bool{}
 	emit := func(events []zotrpc.Event) {
 		for _, ev := range events {
+			if ev.RunID == "" && a.chain != nil {
+				ev.RunID = a.chain.RunID
+			}
 			select {
 			case c.events <- ev:
 			case <-c.done:
@@ -240,7 +300,30 @@ func (c *Client) projectLoop(snap Snapshot) {
 			}
 		}
 	}
-	for raw := range c.frames {
+	descendants := newDescendantMonitor(c, emit)
+	defer descendants.close()
+	descendants.restoreHistorical(snap, "", 0)
+	if a.active() {
+		descendants.hydrateTasks(a)
+	}
+	descendants.discover(a, "", "", 0)
+	for {
+		var raw json.RawMessage
+		select {
+		case page := <-c.historyRequests:
+			if page.Conversation.ID == c.conversation || descendants.published[page.Conversation.ID] {
+				descendants.restoreHistorical(page, "", 0)
+			}
+			continue
+		case frame, ok := <-c.frames:
+			if !ok {
+				return
+			}
+			raw = frame
+		}
+		if descendants.frame(raw) {
+			continue
+		}
 		var frame struct {
 			Type, ID string
 			WatchID  string `json:"watch_id"`
@@ -300,6 +383,9 @@ func (c *Client) projectLoop(snap Snapshot) {
 				delete(c.ownRequests, sub.RequestID)
 			}
 			c.mu.Unlock()
+			if err := c.messages.bind(c.conversation, sub.RequestID, sub.ID); err != nil {
+				emit([]zotrpc.Event{{Type: "warning", Message: "attachment metadata admission binding failed; recovery will use the stable request identity"}})
+			}
 			if ours {
 				own[sub.ID] = true
 			}
@@ -316,7 +402,7 @@ func (c *Client) projectLoop(snap Snapshot) {
 				var conversation Conversation
 				if json.Unmarshal(op.Value, &conversation) == nil {
 					emit([]zotrpc.Event{{Type: "state_changed", State: &zotrpc.State{
-						Provider: conversation.Config.Provider, Model: conversation.Config.Model, Reasoning: conversation.Config.Reasoning,
+						Provider: conversation.Config.Provider, Model: conversation.Config.Model, Reasoning: conversation.Config.Reasoning, Revision: conversation.Revision,
 					}}})
 				}
 			case op.Key == "chain/"+c.conversation && op.Delete:
@@ -324,24 +410,20 @@ func (c *Client) projectLoop(snap Snapshot) {
 			case strings.HasPrefix(op.Key, "entry/"+c.conversation+"/") && !op.Delete:
 				var e Entry
 				if json.Unmarshal(op.Value, &e) == nil {
+					ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+					err := c.hydrateEntry(ctx, c.conversation, &e)
+					cancel()
+					if err != nil {
+						emit([]zotrpc.Event{{Type: "error", Message: "could not recover structured user message"}})
+						c.Close()
+						return
+					}
 					entries = append(entries, e)
 				}
 			case op.Key == "partial/"+c.conversation && !op.Delete:
 				var part Partial
 				if json.Unmarshal(op.Value, &part) == nil {
 					partials = append(partials, part)
-				}
-			case strings.HasPrefix(op.Key, "usage/"+c.conversation+"/") && !op.Delete:
-				var usage struct {
-					Usage struct {
-						Input     int64 `json:"input_tokens"`
-						Output    int64 `json:"output_tokens"`
-						CacheRead int64 `json:"cache_read_tokens"`
-					}
-					Source string
-				}
-				if json.Unmarshal(op.Value, &usage) == nil && usage.Source != "tool" {
-					emit([]zotrpc.Event{{Type: "usage", Input: usage.Usage.Input, Output: usage.Usage.Output, CacheRead: usage.Usage.CacheRead}})
 				}
 			case strings.HasPrefix(op.Key, "submission/") && !op.Delete:
 				var sub submission
@@ -413,15 +495,41 @@ func (c *Client) projectLoop(snap Snapshot) {
 			}
 		}
 		emitProgress()
+		usageEvents := usageOperations(cm.Operations, c.conversation, &totals, true)
+		emit(usageEvents)
+		if len(usageEvents) > 0 {
+			emit([]zotrpc.Event{{Type: "accounting", Accounting: totals.accounting()}})
+		}
+		emit(a.toolEvents())
+		descendants.discover(a, "", "", 0)
+		descendants.prune(a)
 		emit(progress.prune(a))
 		if settled || reset {
 			emit(progress.clear())
 			a.settle()
 			own = map[string]bool{}
 		}
+		if reset && c.conn != nil {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			current, err := c.snapshot(ctx)
+			if err == nil {
+				err = c.prepareHistory(ctx, &current)
+			}
+			cancel()
+			if err == nil {
+				emit([]zotrpc.Event{{Type: "history_window", HistoryBefore: current.HistoryBefore, HistoryFloor: current.HistoryFloor, HistoryMore: current.More}})
+			} else {
+				emit([]zotrpc.Event{{Type: "warning", Message: "Could not refresh archived history cursor after reset"}})
+			}
+		}
 		// Derive once from the final atomic state, never transient key order.
-		emit(a.events())
+		emit(descendants.activity(a))
 		if settled {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			if err := c.ensureParallelTools(ctx); err != nil {
+				emit([]zotrpc.Event{{Type: "warning", Message: "could not update tool scheduling after turn; the next bridge prompt will retry"}})
+			}
+			cancel()
 			emit([]zotrpc.Event{{Type: "turn_end", Stop: stop}, {Type: "done"}})
 			p = newProjector()
 		}

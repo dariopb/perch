@@ -2,7 +2,10 @@ package bridge
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -49,13 +52,44 @@ func (b *Bridge) openAgent(ctx context.Context, opts zotrpc.Options, id, store, 
 			return nil, err
 		}
 	}
-	c, err := zotcontinuous.Open(ctx, zotcontinuous.Options{Zot: opts, Endpoint: b.opts.Endpoint, Token: b.opts.EndpointToken, TLSCA: b.opts.EndpointTLSCA, Conversation: conversation, Workspace: workspace, Store: store})
+	var parallelTools *bool
+	if b.opts.Endpoint == "" {
+		value := !b.opts.SequentialTools
+		parallelTools = &value
+	}
+	messageDir := b.messageDirectory(id, store)
+	if b.opts.AttachmentDir != "" {
+		if err := privateDir(b.opts.AttachmentDir); err != nil {
+			return nil, err
+		}
+	}
+
+	c, err := zotcontinuous.Open(ctx, zotcontinuous.Options{Zot: opts, Endpoint: b.opts.Endpoint, Token: b.opts.EndpointToken, TLSCA: b.opts.EndpointTLSCA, Conversation: conversation, Workspace: workspace, Store: store, ParallelTools: parallelTools, MessageStoreDir: messageDir})
 	if err != nil {
 		return nil, err
 	}
 	return c, nil
 }
 
+func (b *Bridge) messageDirectory(id, store string) string {
+	if b.opts.AttachmentDir == "" {
+		return ""
+	}
+	scope := store
+	if validStorageID(filepath.Base(store)) {
+		scope = "managed-store:" + filepath.Base(store)
+	}
+	// External sockets may rotate; conversation/submission/request identities,
+	// not the current endpoint path, bind their metadata within this profile.
+	if b.opts.Endpoint != "" {
+		scope = "external-conversations"
+	}
+	if scope == "" {
+		scope = "managed:" + id
+	}
+	sum := sha256.Sum256([]byte(scope))
+	return filepath.Join(b.opts.AttachmentDir, hex.EncodeToString(sum[:]))
+}
 func shellQuote(s string) string { return "'" + strings.ReplaceAll(s, "'", "'\"'\"'") + "'" }
 func (b *Bridge) attachCommand(cwd, endpoint, conversation string) string {
 	bin := b.opts.Zot.Binary
@@ -76,13 +110,13 @@ func (b *Bridge) attachCommand(cwd, endpoint, conversation string) string {
 // output, without starting prompts or rescanning for every historical turn.
 func (b *Bridge) loadHistoryLocked(s *session, c *zotcontinuous.Client) {
 	if c.Initial().More {
-		b.logf("session %s: showing the newest 1000 continuous history entries", s.uri)
+		b.logf("session %s: showing a recent complete-turn history window; older history is available through fetchTurns", s.uri)
 	}
 	for _, ev := range c.History() {
 		switch ev.Type {
 		case "user_message":
 			if s.mapper == nil {
-				b.remoteTurnLocked(s, ev.Message)
+				b.remoteMessageEventLocked(s, ev)
 			}
 		case "done":
 			if s.mapper != nil {
@@ -91,6 +125,8 @@ func (b *Bridge) loadHistoryLocked(s *session, c *zotcontinuous.Client) {
 				}
 				s.mapper = nil
 			}
+		case "accounting":
+			b.onEventLocked(s, ev)
 		case "history_reset":
 			// Historical resets are filtered by the client's history projection.
 		default:
@@ -101,16 +137,39 @@ func (b *Bridge) loadHistoryLocked(s *session, c *zotcontinuous.Client) {
 			}
 		}
 	}
+	initial := c.Initial()
+	b.setHistoryWindowLocked(s, b.host.ChatLocked(s.chat), initial.Conversation.ID, initial.HistoryBefore, initial.HistoryFloor, initial.More)
 	b.publishLocked(s)
 }
 func (b *Bridge) remoteTurnLocked(s *session, text string) {
+	b.remoteMessageEventLocked(s, zotrpc.Event{Type: "user_message", Message: text})
+}
+func (b *Bridge) remoteMessageEventLocked(s *session, ev zotrpc.Event) {
 	if s.mapper != nil || s.draining {
 		return
 	}
-	id := fmt.Sprintf("remote-%d-%d", time.Now().UnixMilli(), b.turnSeq.Add(1))
-	msg := ahptypes.Message{Text: text, Origin: ahptypes.MessageOrigin{Kind: ahptypes.MessageKindUser}}
+	msg, err := messageFromEvent(ev)
+	if err != nil || b.registerMessageResourcesLocked(ev) != nil {
+		b.logf("session %s: structured message recovery failed", s.uri)
+		return
+	}
+	id := ev.MessageTurnID
+	if id == "" && ev.ID != "" {
+		sum := sha256.Sum256([]byte(ev.MessageConversationID + "\x00" + ev.ID))
+		id = "remote-" + hex.EncodeToString(sum[:])
+	}
+	if id == "" {
+		id = fmt.Sprintf("remote-%d-%d", time.Now().UnixMilli(), b.turnSeq.Add(1))
+	}
+	chat := b.host.ChatLocked(s.chat)
+	for _, turn := range chat.Turns {
+		if turn.Id == id {
+			return
+		}
+	}
 	b.host.DispatchLocked(s.chat, act(&ahptypes.ChatTurnStartedAction{TurnId: id, StartedAt: now(), Message: msg}))
 	s.mapper = newTurnMapper(id, time.Now(), s.cwd, s.model)
-	b.autoTitleLocked(s, text)
+	b.setContextWindowLocked(s)
+	b.autoTitleLocked(s, msg.Text)
 	b.publishLocked(s)
 }

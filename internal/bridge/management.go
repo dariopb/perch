@@ -5,6 +5,7 @@ import (
 
 	"github.com/dariopb/zot-ahp/internal/ahphost"
 	"github.com/dariopb/zot-ahp/internal/zotcontinuous"
+	"github.com/dariopb/zot-ahp/internal/zotrpc"
 	"github.com/microsoft/agent-host-protocol/clients/go/ahptypes"
 )
 
@@ -36,6 +37,7 @@ type ManagedSession struct {
 	Model          *ahptypes.SessionModelInfo `json:"model,omitempty"`
 	Capabilities   *ModelCapabilities         `json:"capabilities,omitempty"`
 	Reasoning      string                     `json:"reasoning"`
+	Usage          *zotrpc.Accounting         `json:"usage,omitempty"`
 }
 
 func (b *Bridge) managementSessionLocked(s *session) ManagedSession {
@@ -51,6 +53,10 @@ func (b *Bridge) managementSessionLocked(s *session) ManagedSession {
 	}
 	m.Model, m.Capabilities = b.currentModelLocked(s)
 	m.Reasoning = s.reasoning
+	if s.accounting != nil {
+		copy := *s.accounting
+		m.Usage = &copy
+	}
 	if s.zot != nil {
 		select {
 		case <-s.zot.Done():

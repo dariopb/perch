@@ -1,6 +1,6 @@
 // Package bridge serves zot sessions over the Agent Host Protocol.
 //
-// Each AHP session has one chat backed by a private continuous host or a
+// Each AHP session has a main chat backed by a private continuous host or a
 // connection to an externally owned host. Client turns are reduced first,
 // then admitted to the continuous conversation. Committed host changes and
 // live previews become host-originated AHP actions through turnMapper.
@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"sort"
 	"strings"
 	"sync"
@@ -45,6 +46,9 @@ type Options struct {
 	AgentName string
 	// Zot configures managed hosts. CWD is overwritten per session.
 	Zot zotrpc.Options
+	// SequentialTools opts managed conversations out of the parallel default.
+	// External conversations retain their host's scheduling policy.
+	SequentialTools bool
 	// Endpoint selects an existing continuous host. Empty starts an owned host
 	// per AHP session. Workspace/Conversation select an external conversation.
 	Endpoint, EndpointToken, EndpointTokenFile, EndpointTLSCA string
@@ -59,6 +63,9 @@ type Options struct {
 	// The caller must hold an exclusive lock on it before New/RestoreSessions
 	// and through Shutdown; registry loading also removes orphaned stores.
 	SessionsDir string
+	// AttachmentDir is stable storage for AHP-only message metadata when
+	// attaching to external hosts. Managed stores supply their own default.
+	AttachmentDir string
 	// DefaultModel and DefaultReasoning seed new chats' model picker.
 	DefaultModel     string
 	DefaultReasoning string
@@ -82,12 +89,17 @@ type session struct {
 
 	model, reasoning string // what zot is currently set to
 	provider         string
+	accounting       *zotrpc.Accounting
+	configuring      bool
+	configRevision   uint64
 	models           []zotrpc.Model // catalogue from this session's host
 	draftModel       string         // last model selected in the client draft
 
-	mapper   *turnMapper // the turn being streamed, nil when idle
-	draining bool        // a cancelled turn is still winding down in zot
-	deferred []func()    // work waiting for zot to be up or idle
+	mapper             *turnMapper // the turn being streamed, nil when idle
+	children           map[string]*childView
+	attachmentRequests map[string]string
+	draining           bool     // a cancelled turn is still winding down in zot
+	deferred           []func() // work waiting for zot to be up or idle
 
 	cmds chan func() // serialized calls into zot
 
@@ -110,6 +122,7 @@ type Bridge struct {
 	ctx         context.Context
 	cancel      context.CancelFunc
 	starts      sync.WaitGroup
+	histories   map[ahphost.URI]*historyState
 	cleanups    sync.WaitGroup           // explicit deletion, including cancelled startups
 	registryDir string                   // absolute durable registry directory, under host lock
 	records     map[string]sessionRecord // includes records not yet restored
@@ -125,7 +138,7 @@ func New(host *ahphost.Host, opts Options) *Bridge {
 		opts.Logf = func(string, ...any) {}
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	b := &Bridge{host: host, opts: opts, sessions: map[ahphost.URI]*session{}, ctx: ctx, cancel: cancel}
+	b := &Bridge{host: host, opts: opts, sessions: map[ahphost.URI]*session{}, histories: map[ahphost.URI]*historyState{}, ctx: ctx, cancel: cancel}
 	host.SetBackend(b)
 	host.Do(func() {
 		for i := range host.RootLocked().Agents {
@@ -246,8 +259,12 @@ func (b *Bridge) summaryLocked(s *session) ahptypes.SessionSummary {
 	if chat != nil {
 		sum.Status = (st.Status &^ statusActivityMask) | (chat.Status & statusActivityMask)
 		sum.ModifiedAt = chat.ModifiedAt
-		cs := chat.Status
-		sum.Chats = []ahptypes.SessionChatSummary{{Resource: s.chat, Title: st.Title, Status: &cs}}
+		for _, summary := range st.Chats {
+			if c := b.host.ChatLocked(summary.Resource); c != nil {
+				status := c.Status
+				sum.Chats = append(sum.Chats, ahptypes.SessionChatSummary{Resource: c.Resource, Title: summary.Title, Status: &status, Origin: c.Origin, Interactivity: c.Interactivity, Provider: c.Provider})
+			}
+		}
 	}
 	return sum
 }
@@ -279,7 +296,7 @@ func (b *Bridge) publishLocked(s *session) {
 	if len(st.Chats) > 0 {
 		prev := st.Chats[0]
 		cur := chatSummaryOf(chat)
-		// The session's only chat is named after the session: AHP has no
+		// The session's main chat is named after the session: AHP has no
 		// chat rename action, and VS Code renames a chat via its session.
 		cur.Title = st.Title
 		if prev.Activity != nil && cur.Activity == nil {
@@ -322,7 +339,7 @@ func (b *Bridge) publishLocked(s *session) {
 	if p.ModifiedAt != sum.ModifiedAt {
 		changes["modifiedAt"] = sum.ModifiedAt
 	}
-	if len(p.Chats) > 0 && len(sum.Chats) > 0 && (p.Chats[0].Title != sum.Chats[0].Title || !eqStatus(p.Chats[0].Status, sum.Chats[0].Status)) {
+	if !reflect.DeepEqual(p.Chats, sum.Chats) {
 		changes["chats"] = sum.Chats
 	}
 	if len(changes) > 0 {
@@ -334,7 +351,7 @@ func (b *Bridge) publishLocked(s *session) {
 func chatSummaryOf(c *ahptypes.ChatState) ahptypes.ChatSummary {
 	return ahptypes.ChatSummary{
 		Resource: c.Resource, Title: c.Title, Status: c.Status, Activity: c.Activity,
-		ModifiedAt: c.ModifiedAt, Origin: c.Origin,
+		ModifiedAt: c.ModifiedAt, Origin: c.Origin, Interactivity: c.Interactivity, Provider: c.Provider, WorkingDirectories: c.WorkingDirectories,
 	}
 }
 
@@ -581,6 +598,7 @@ func (b *Bridge) startZotLocked(s *session, first bool) {
 			retained = true
 			b.logf("session %s: zot working directory: %s", s.uri, s.cwd)
 			s.model, s.reasoning, s.provider = st.Model, st.Reasoning, st.Provider
+			s.configRevision = st.Revision
 			s.models = models
 			b.publishModelsLocked(s)
 			b.publishModelStateLocked(s)
@@ -651,6 +669,11 @@ func (b *Bridge) DisposeSession(uri ahphost.URI, fromVSCode bool) error {
 	}
 	close(s.cmds)
 	delete(b.sessions, uri)
+	for _, child := range s.children {
+		delete(b.histories, child.uri)
+		b.host.DeleteChannelLocked(child.uri)
+	}
+	delete(b.histories, s.chat)
 	b.host.DeleteChannelLocked(s.chat)
 	b.host.DeleteChannelLocked(s.changeset)
 	s.baseline = nil
@@ -740,9 +763,31 @@ func (b *Bridge) eventLoop(s *session, c agentClient, gen int) {
 }
 
 func (b *Bridge) onEventLocked(s *session, ev zotrpc.Event) {
+	if ev.Type == "child_chat" && ev.Child != nil {
+		b.onChildChatLocked(s, ev.Child)
+		return
+	}
+	if ev.Type == "warning" {
+		b.logf("session %s: %s", s.uri, ev.Message)
+		return
+	}
+	if ev.Type == "accounting" && ev.Accounting != nil {
+		copy := *ev.Accounting
+		s.accounting = &copy
+		b.publishModelStateLocked(s)
+		return
+	}
 	if ev.Type == "state_changed" && ev.State != nil {
+		if ev.State.Revision != 0 && ev.State.Revision < s.configRevision {
+			return
+		}
+		s.configRevision = ev.State.Revision
 		changed := s.provider != ev.State.Provider || s.model != ev.State.Model
 		s.model, s.reasoning, s.provider = ev.State.Model, ev.State.Reasoning, ev.State.Provider
+		if s.mapper != nil {
+			s.mapper.model = s.model
+			b.setContextWindowLocked(s)
+		}
 		b.publishModelStateLocked(s)
 		if changed {
 			b.refreshModelsLocked(s)
@@ -750,11 +795,20 @@ func (b *Bridge) onEventLocked(s *session, ev zotrpc.Event) {
 		return
 	}
 	if ev.Type == "user_message" && !b.opts.LegacyRPC {
-		b.remoteTurnLocked(s, ev.Message)
+		b.remoteMessageEventLocked(s, ev)
+		return
+	}
+	if ev.Type == "history_window" {
+		chat := b.host.ChatLocked(s.chat)
+		b.setHistoryWindowLocked(s, chat, s.conversation, ev.HistoryBefore, ev.HistoryFloor, ev.HistoryMore)
+		b.host.DispatchLocked(s.chat, ahptypes.StateAction{Value: &ahptypes.ChatTurnsLoadedAction{Type: ahptypes.ActionTypeChatTurnsLoaded, Turns: []ahptypes.Turn{}, TurnsNextCursor: chat.TurnsNextCursor}})
 		return
 	}
 	if ev.Type == "history_reset" {
 		b.logf("session %s: continuous conversation was reset externally", s.uri)
+		b.clearHistoryLocked(s.chat)
+		s.mapper = nil
+		b.publishLocked(s)
 		return
 	}
 	if ev.Type == "done" {
@@ -807,7 +861,7 @@ func (b *Bridge) afterTurnLocked(s *session) {
 // messages are delivered the same way, ahead of queued ones.
 func (b *Bridge) consumeQueueLocked(s *session) {
 	chat := b.host.ChatLocked(s.chat)
-	if chat == nil || chat.ActiveTurn != nil || s.mapper != nil || s.draining || s.refreshing || len(chat.QueuedMessages) == 0 {
+	if chat == nil || chat.ActiveTurn != nil || s.mapper != nil || s.draining || s.refreshing || s.configuring || len(chat.QueuedMessages) == 0 {
 		return
 	}
 	next := chat.QueuedMessages[0]
@@ -823,6 +877,13 @@ func (b *Bridge) consumeQueueLocked(s *session) {
 	}
 	b.host.DispatchLocked(s.chat, act(&ahptypes.ChatPendingMessageRemovedAction{Kind: kind, Id: next.Id}))
 	turnID := fmt.Sprintf("t%d-%d", time.Now().UnixMilli(), b.turnSeq.Add(1))
+	if prepared := s.attachmentRequests["queued:"+next.Id]; prepared != "" {
+		s.attachmentRequests[turnID] = prepared
+		delete(s.attachmentRequests, "queued:"+next.Id)
+		if c, ok := s.zot.(*zotcontinuous.Client); ok {
+			_ = c.UpdatePreparedTurn(prepared, turnID)
+		}
+	}
 	id := next.Id
 	started := &ahptypes.ChatTurnStartedAction{TurnId: turnID, StartedAt: now(), Message: next.Message, QueuedMessageId: &id}
 	b.host.DispatchLocked(s.chat, act(started))
@@ -843,6 +904,13 @@ func (b *Bridge) sessionForChannel(uri ahphost.URI) *session {
 
 // ValidateClientAction implements ahphost.Backend.
 func (b *Bridge) ValidateClientAction(channel ahphost.URI, action ahptypes.StateAction, clientID string) string {
+	if chat := b.host.ChatLocked(channel); chat != nil && chat.Interactivity != nil && *chat.Interactivity == ahptypes.ChatInteractivityReadOnly {
+		switch action.Value.(type) {
+		case *ahptypes.ChatIsReadChangedAction, *ahptypes.ChatIsArchivedChangedAction:
+		default:
+			return "Subagent chats are read-only"
+		}
+	}
 	s := b.sessionForChannel(channel)
 	if s == nil {
 		if channel == ahphost.RootURI {
@@ -859,14 +927,36 @@ func (b *Bridge) ValidateClientAction(channel ahphost.URI, action ahptypes.State
 	chat := b.host.ChatLocked(s.chat)
 	switch a := action.Value.(type) {
 	case *ahptypes.ChatTurnStartedAction:
+		if s.configuring {
+			return "Session configuration is being updated"
+		}
 		if chat.ActiveTurn != nil {
 			return "A turn is already in progress"
 		}
 		if a.TurnId == "" {
 			return "turnId is required"
 		}
+		for _, turn := range chat.Turns {
+			if turn.Id == a.TurnId {
+				return "turnId must be unique in this chat"
+			}
+		}
 		if st := b.host.SessionLocked(s.uri); st.Lifecycle == ahptypes.SessionLifecycleFailed {
 			return "The session failed to start"
+		}
+		if !b.opts.LegacyRPC {
+			if reason := b.prepareAttachmentMessageLocked(s, a.TurnId, &a.Message); reason != "" {
+				return reason
+			}
+		}
+	case *ahptypes.ChatPendingMessageSetAction:
+		if !b.opts.LegacyRPC && len(a.Message.Attachments) > 0 {
+			if a.Id == "" {
+				return "Pending message ID is required"
+			}
+			if reason := b.prepareAttachmentMessageLocked(s, "queued:"+a.Id, &a.Message); reason != "" {
+				return reason
+			}
 		}
 	case *ahptypes.ChatTurnCancelledAction:
 		if chat.ActiveTurn == nil || chat.ActiveTurn.Id != a.TurnId {
@@ -898,6 +988,15 @@ func (b *Bridge) ValidateClientAction(channel ahphost.URI, action ahptypes.State
 func (b *Bridge) AfterClientAction(channel ahphost.URI, action ahptypes.StateAction, clientID string) {
 	s := b.sessionForChannel(channel)
 	if s == nil {
+		for _, owner := range b.sessions {
+			for _, child := range owner.children {
+				if child.uri == channel {
+					b.publishChildSummary(owner, child)
+					b.publishLocked(owner)
+					return
+				}
+			}
+		}
 		return
 	}
 	switch a := action.Value.(type) {
@@ -926,6 +1025,7 @@ func (b *Bridge) beginTurnLocked(s *session, turnID string, msg ahptypes.Message
 		model = msg.Model.Id
 	}
 	s.mapper = newTurnMapper(turnID, time.Now(), s.cwd, model)
+	b.setContextWindowLocked(s)
 	b.autoTitleLocked(s, msg.Text)
 	for _, a := range s.mapper.setActivity(activityThinking) {
 		b.host.DispatchLocked(s.chat, a)
@@ -949,7 +1049,14 @@ func (b *Bridge) sendPromptLocked(s *session, turnID string, msg ahptypes.Messag
 	if c == nil || s.mapper == nil || s.mapper.turnID != turnID {
 		return
 	}
-	text, images := promptFor(msg, s.cwd)
+	modelMessage, err := b.modelMessageLocked(msg)
+	if err != nil {
+		b.finishTurnLocked(s, s.mapper.fail("Attachment content is unavailable"))
+		return
+	}
+	text, images := promptFor(modelMessage, s.cwd)
+	prepared := s.attachmentRequests[turnID]
+	delete(s.attachmentRequests, turnID)
 	wantModel, wantReasoning := "", ""
 	if msg.Model != nil {
 		if msg.Model.Id != "" && msg.Model.Id != s.model {
@@ -988,7 +1095,11 @@ func (b *Bridge) sendPromptLocked(s *session, turnID string, msg ahptypes.Messag
 			}
 		}
 		if err == nil {
-			err = c.Prompt(ctx, text, images)
+			if prepared != "" {
+				err = c.(*zotcontinuous.Client).PromptPrepared(ctx, text, images, prepared)
+			} else {
+				err = c.Prompt(ctx, text, images)
+			}
 		}
 		if err != nil {
 			b.host.Do(func() {

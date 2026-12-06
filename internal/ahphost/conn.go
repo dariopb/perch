@@ -158,7 +158,7 @@ func (h *Host) Serve(ctx context.Context, t Transport) {
 		}
 		var msg inbound
 		if err := json.Unmarshal(data, &msg); err != nil || msg.Method == "" {
-			h.debugf("dropping unroutable frame: %.200s", data)
+			h.debugf("dropping unroutable frame")
 			continue
 		}
 		if len(msg.ID) > 0 && string(msg.ID) != "null" {
@@ -197,12 +197,16 @@ func (h *Host) respondLocked(c *Conn, id json.RawMessage, result any, err error)
 var vscodeClientNames = map[string]bool{"vscode-editor-window": true, "vscode-agents-window": true}
 
 func (h *Host) handleRequest(c *Conn, req *inbound) {
+	if req.Method == "fetchTurns" {
+		h.handleFetchTurns(c, req)
+		return
+	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	h.debugf("← %s %.300s", req.Method, req.Params)
+	h.debugf("← %s", req.Method)
 	result, err := h.dispatchRequestLocked(c, req)
 	if err != nil {
-		h.logf("%s failed: %v", req.Method, err)
+		h.logf("%s failed", req.Method)
 	}
 	h.respondLocked(c, req.ID, result, err)
 	var pe *ProtocolError
@@ -335,9 +339,7 @@ func (h *Host) dispatchRequestLocked(c *Conn, req *inbound) (any, error) {
 		return backend.InvokeChangesetOperation(p)
 	case "sessionConfigCompletions":
 		return ahptypes.SessionConfigCompletionsResult{Items: []ahptypes.SessionConfigValueItem{}}, nil
-	case "fetchTurns", "fetchDeferredTurns":
-		// Every retained turn is always in the snapshot, so there is nothing
-		// older to load.
+	case "fetchDeferredTurns":
 		return struct{}{}, nil
 	case "authenticate", "resourceRequest":
 		// No protected resources: credentials stay with zot on the host.
@@ -347,6 +349,9 @@ func (h *Host) dispatchRequestLocked(c *Conn, req *inbound) (any, error) {
 		p, err := decode[ahptypes.ResourceReadParams](req.Params)
 		if err != nil {
 			return nil, err
+		}
+		if strings.HasPrefix(p.Uri, "zot-attachment:") {
+			return h.handleMessageResourceLocked(c, req.Method, p)
 		}
 		if strings.HasPrefix(p.Uri, "zot-content:/") {
 			switch req.Method {
@@ -507,12 +512,12 @@ func (h *Host) handleNotification(c *Conn, msg *inbound) {
 			delete(c.subs, p.Channel)
 		}
 	case "dispatchAction":
-		// Include incoming action payloads in debug traces, not just the
-		// outgoing action type, so client model/config changes can be diagnosed.
-		h.debugf("← %s %.2000s", msg.Method, msg.Params)
+		// Do not log action bodies: messages can include attachment bytes and
+		// credential-bearing metadata, even when debug tracing is enabled.
+		h.debugf("← %s", msg.Method)
 		p, err := decode[ahptypes.DispatchActionParams](msg.Params)
 		if err != nil {
-			h.logf("malformed dispatchAction: %v", err)
+			h.logf("malformed dispatchAction")
 			return
 		}
 		h.dispatchClientActionLocked(c, p)

@@ -24,7 +24,19 @@ import (
 // Event is one stream notification from zot (`text_delta`, `tool_call`, ...).
 // Fields not used by a given type are zero.
 type Event struct {
-	Type string `json:"type"`
+	Type                  string                     `json:"type"`
+	RunID                 string                     `json:"run_id,omitempty"`
+	Child                 *ChildChat                 `json:"child,omitempty"`
+	ToolMeta              map[string]json.RawMessage `json:"tool_meta,omitempty"`
+	UserMessage           json.RawMessage            `json:"user_message,omitempty"`
+	MessageResources      map[string]MessageResource `json:"message_resources,omitempty"`
+	MessageTurnID         string                     `json:"message_turn_id,omitempty"`
+	MessageConversationID string                     `json:"message_conversation_id,omitempty"`
+	HistoryArchived       bool                       `json:"history_archived,omitempty"`
+	HistoryBefore         uint64                     `json:"history_before,omitempty"`
+	HistoryFloor          uint64                     `json:"history_floor,omitempty"`
+	HistoryMore           bool                       `json:"history_more,omitempty"`
+	ArchiveReset          uint64                     `json:"archive_reset,omitempty"`
 
 	// text_delta, reasoning_delta, tool_use_args
 	Delta string `json:"delta,omitempty"`
@@ -57,6 +69,16 @@ type Event struct {
 
 	// error
 	Message string `json:"message,omitempty"`
+
+	// UsageID identifies an immutable ledger row or a replaceable child total.
+	UsageID         string      `json:"usage_id,omitempty"`
+	UsageSnapshot   bool        `json:"usage_snapshot,omitempty"`
+	UsageStatus     string      `json:"usage_status,omitempty"`
+	UsageIncomplete bool        `json:"usage_incomplete,omitempty"`
+	UsageModel      string      `json:"usage_model,omitempty"`
+	Unknown         int         `json:"unknown,omitempty"`
+	ContextTokens   *int64      `json:"context_tokens,omitempty"`
+	Accounting      *Accounting `json:"accounting,omitempty"`
 
 	// usage
 	Input      int64   `json:"input,omitempty"`
@@ -111,6 +133,7 @@ type Model struct {
 
 // State is the `get_state` snapshot.
 type State struct {
+	Revision     uint64 `json:"revision,omitempty"`
 	Provider     string `json:"provider"`
 	Model        string `json:"model"`
 	Reasoning    string `json:"reasoning"`

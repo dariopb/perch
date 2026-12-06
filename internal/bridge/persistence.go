@@ -69,6 +69,11 @@ func (b *Bridge) loadRegistryLocked() error {
 	if err = privateDir(filepath.Join(dir, "stores")); err != nil {
 		return err
 	}
+	if b.opts.AttachmentDir != "" {
+		if err := privateDir(b.opts.AttachmentDir); err != nil {
+			return err
+		}
+	}
 	b.registryDir = dir
 	data, err := os.ReadFile(filepath.Join(dir, "sessions.json"))
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -117,8 +122,14 @@ func (b *Bridge) cleanupOrphanedStoresLocked(referenced map[string]bool) {
 		if !validStorageID(entry.Name()) || referenced[entry.Name()] || !entry.IsDir() {
 			continue
 		}
-		if err := os.RemoveAll(filepath.Join(dir, entry.Name())); err != nil {
+		store := filepath.Join(dir, entry.Name())
+		if err := os.RemoveAll(store); err != nil {
 			b.logf("remove orphaned durable store %s: %v", entry.Name(), err)
+		}
+		if metadata := b.messageDirectory("", store); metadata != "" {
+			if os.RemoveAll(metadata) != nil {
+				b.logf("orphaned attachment metadata cleanup failed")
+			}
 		}
 	}
 }
@@ -275,5 +286,12 @@ func (b *Bridge) cleanupStore(s *session) {
 	}
 	if err := os.RemoveAll(s.store); err != nil {
 		b.logf("session %s: remove durable store: %v", s.uri, err)
+	}
+	if b.opts.Endpoint == "" {
+		if dir := b.messageDirectory("", s.store); dir != "" {
+			if os.RemoveAll(dir) != nil {
+				b.logf("session %s: attachment metadata cleanup failed", s.uri)
+			}
+		}
 	}
 }

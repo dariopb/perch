@@ -87,7 +87,8 @@ func (b *Bridge) publishModelStateLocked(s *session) {
 		Model        *ahptypes.SessionModelInfo `json:"model,omitempty"`
 		Capabilities *ModelCapabilities         `json:"capabilities,omitempty"`
 		Reasoning    string                     `json:"reasoning"`
-	}{model, caps, s.reasoning})
+		Usage        *zotrpc.Accounting         `json:"usage,omitempty"`
+	}{model, caps, s.reasoning, s.accounting})
 	st := b.host.SessionLocked(s.uri)
 	if bytes.Equal(st.Meta["zot"], value) {
 		return
@@ -120,6 +121,7 @@ func (b *Bridge) refreshModelsLocked(s *session) {
 				return
 			}
 			s.models = models
+			b.setContextWindowLocked(s)
 			b.publishModelsLocked(s)
 			b.publishModelStateLocked(s)
 		})

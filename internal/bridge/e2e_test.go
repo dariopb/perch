@@ -316,8 +316,15 @@ func TestTurnRoundTrip(t *testing.T) {
 	if text[0] != "Hello, I'll check the repo." || text[1] != "Done: there is a README." {
 		t.Fatalf("text: %q", text)
 	}
-	if turn.Usage == nil || turn.Usage.InputTokens == nil || *turn.Usage.InputTokens != 250 {
+	if turn.Usage == nil || turn.Usage.InputTokens == nil || *turn.Usage.InputTokens != 150 {
 		t.Fatalf("usage: %+v", turn.Usage)
+	}
+	var totals []struct {
+		Input  int64 `json:"inputTokens"`
+		Output int64 `json:"outputTokens"`
+	}
+	if err := json.Unmarshal(turn.Usage.Meta["turnTokenTotals"], &totals); err != nil || len(totals) != 1 || totals[0].Input != 255 || totals[0].Output != 30 {
+		t.Fatalf("whole-turn usage: %s (%v)", turn.Usage.Meta["turnTokenTotals"], err)
 	}
 	assertConverged(t, c, chat, mirror)
 

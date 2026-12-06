@@ -30,19 +30,23 @@ const (
 // ignore new IDs rather than evicting tombstones and accepting late progress.
 const (
 	maxTurnTools       = 256
-	maxProgressSources = 16
+	maxProgressSources = 64
 	maxProgressBytes   = 16 << 10
 )
 
 type toolCall struct {
-	name     string
-	started  bool
-	ready    bool // only a committed tool_call can make a tool ready
-	done     bool
-	progress map[string]string
-	rendered string
-	running  string
-	finished string // past-tense description
+	name                 string
+	started              bool
+	ready                bool // only a committed tool_call can make a tool ready
+	done                 bool
+	progress             map[string]string
+	rendered             string
+	running              string
+	finished             string // past-tense description
+	status               string
+	meta                 map[string]json.RawMessage
+	childURI, childTitle string
+	linkRendered         bool
 }
 
 // turnMapper translates one AHP turn's worth of zot events into chat
@@ -63,9 +67,15 @@ type turnMapper struct {
 	partID   string
 	partKind ahptypes.ResponsePartKind
 
-	tools    map[string]*toolCall
-	usage    ahptypes.UsageInfo
-	hasUsage bool
+	tools         map[string]*toolCall
+	usage         ahptypes.UsageInfo
+	hasUsage      bool
+	usageReports  map[string]zotrpc.Event
+	usageSeq      int
+	contextTokens *int64
+	contextWindow int64
+	latestRoot    *zotrpc.Event
+	runID         string
 
 	result       outcome
 	errMsg       string
@@ -75,7 +85,7 @@ type turnMapper struct {
 }
 
 func newTurnMapper(turnID string, startedAt time.Time, cwd, model string) *turnMapper {
-	return &turnMapper{turnID: turnID, startedAt: startedAt, cwd: cwd, model: model, tools: map[string]*toolCall{}}
+	return &turnMapper{turnID: turnID, startedAt: startedAt, cwd: cwd, model: model, tools: map[string]*toolCall{}, usageReports: map[string]zotrpc.Event{}}
 }
 
 func act(v any) ahptypes.StateAction {
@@ -277,10 +287,14 @@ func (m *turnMapper) readyTool(id, name string, args json.RawMessage) []ahptypes
 		// The continuous host owns execution/approval policy. The mapper
 		// projects committed calls, not an approval broker.
 		Confirmed: &confirmed,
+		Meta:      t.meta,
 	}
 	if len(args) > 0 && string(args) != "null" {
 		s := string(args)
 		ready.ToolInput = &ahptypes.ToolInput{Inline: &s}
+	}
+	if t.status != "" {
+		ready.InvocationMessage = ahptypes.NewStringOrMarkdownPlain(t.status)
 	}
 	out = append(out, act(ready))
 	out = append(out, m.fallbackActivity(running)...)
@@ -325,13 +339,24 @@ func (m *turnMapper) flushProgress(id string, t *toolCall) []ahptypes.StateActio
 	for _, source := range keys {
 		parts = append(parts, t.progress[source])
 	}
-	text := tail(strings.Join(parts, "\n"), maxProgressBytes)
-	if text == t.rendered {
+	joined := strings.Join(parts, "\n")
+	text := tail(joined, maxProgressBytes)
+	if len(joined) > maxProgressBytes {
+		// Keep every source's state visible even when output tails overflow.
+		var headings []string
+		for _, part := range parts {
+			headings = append(headings, firstLine(part))
+		}
+		header := tail(strings.Join(headings, "\n"), maxProgressBytes/3) + "\n…\n"
+		text = header + tail(joined, maxProgressBytes-len(header))
+	}
+	if text == t.rendered && (t.childURI == "" || t.linkRendered) {
 		return nil
 	}
 	t.rendered = text
+	t.linkRendered = t.childURI != ""
 	return []ahptypes.StateAction{act(&ahptypes.ChatToolCallContentChangedAction{
-		TurnId: m.turnID, ToolCallId: id, Content: textContent(text),
+		TurnId: m.turnID, ToolCallId: id, Content: toolContent(t, textContent(text)), Meta: t.meta,
 	})}
 }
 
@@ -388,6 +413,9 @@ func (m *turnMapper) handle(ev zotrpc.Event) []ahptypes.StateAction {
 	if m.finished {
 		return nil
 	}
+	if ev.RunID != "" {
+		m.runID = ev.RunID
+	}
 	switch ev.Type {
 	case "activity":
 		m.hostActivity = ev.Text
@@ -419,6 +447,10 @@ func (m *turnMapper) handle(ev zotrpc.Event) []ahptypes.StateAction {
 			return nil
 		}
 		return m.readyTool(ev.ID, ev.Name, ev.Args)
+	case "tool_link":
+		return m.toolLink(ev)
+	case "tool_status":
+		return m.toolStatus(ev)
 	case "tool_progress":
 		return m.toolProgress(ev)
 	case "tool_result":
@@ -449,30 +481,11 @@ func (m *turnMapper) handle(ev zotrpc.Event) []ahptypes.StateAction {
 		} else {
 			res.PastTenseMessage = ahptypes.NewStringOrMarkdownPlain(t.finished)
 		}
-		out = append(out, act(&ahptypes.ChatToolCallCompleteAction{TurnId: m.turnID, ToolCallId: ev.ID, Result: res}))
+		res.Content = toolContent(t, res.Content)
+		out = append(out, act(&ahptypes.ChatToolCallCompleteAction{TurnId: m.turnID, ToolCallId: ev.ID, Result: res, Meta: t.meta}))
 		return append(out, m.toolFallback()...)
 	case "usage":
-		if ev.Auxiliary {
-			return nil
-		}
-		// AHP's chat/usage replaces the turn's usage, so report the running
-		// total of every model call in this turn.
-		m.hasUsage = true
-		add := func(p **int64, v int64) {
-			if *p == nil {
-				*p = new(int64)
-			}
-			**p += v
-		}
-		add(&m.usage.InputTokens, ev.Input)
-		add(&m.usage.OutputTokens, ev.Output)
-		add(&m.usage.CacheReadTokens, ev.CacheRead)
-		if m.model != "" {
-			model := m.model
-			m.usage.Model = &model
-		}
-		u := m.usage
-		return []ahptypes.StateAction{act(&ahptypes.ChatUsageAction{TurnId: m.turnID, Usage: u})}
+		return m.reportUsage(ev)
 	case "turn_end":
 		switch ev.Stop {
 		case "aborted":

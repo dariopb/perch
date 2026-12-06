@@ -67,6 +67,7 @@ zot-ahp listening on ws://127.0.0.1:34791/ahp-bridge?tkn=8e1e…
 | `--cwd` | current directory | Default working directory for new sessions |
 | `--zot` | `zot` | The zot executable |
 | `--debug` | off | Log AHP requests and actions, including incoming action payloads |
+| `--sequential-tools` | off | Opt managed sessions out of parallel tool rounds; not valid with `--endpoint` |
 | `--version` | | Print the host version and exit |
 | `--endpoint` | unset (managed) | Existing continuous Unix socket or TCP `host:port` |
 | `--conversation` | unset | Attach to this existing external conversation ID |
@@ -81,8 +82,8 @@ server name. Name overrides apply only to the current run.
 
 Listener flag overrides apply only to the current run; they do not update `settings.json`. To
 turn the token off permanently, set `"token": null` in that file. Keep it on whenever the port
-can be reached from anywhere other than localhost. Debug logs can contain messages, attachments
-or other sensitive action data; protect them accordingly.
+can be reached from anywhere other than localhost. Debug traces record methods/action types,
+not message bodies or attachment bytes. Protect connection URLs and provider-side logs separately.
 
 ### Managed hosts and TUI attachment (default)
 
@@ -90,6 +91,20 @@ At startup, the bridge creates an initial session in `--cwd` (the current direct
 so you get a TUI attachment command **without connecting VS Code or creating a chat first**.
 This session is listed in VS Code; open it to share the TUI's conversation. Creating a different
 session creates a separate conversation and host.
+
+**Managed sessions default to parallel tool rounds.** The bridge sets zot's
+`parallel_tools: true` conversation policy; independent calls in the same model response,
+including subagent delegations, may execute concurrently. New child conversations inherit
+it. This applies to **all tools**, not just subagents: agents editing shared files or running
+conflicting shell commands must order dependent work in separate responses. Zot still keeps
+rounds containing `handoff` sequential.
+
+Use `zot-ahp --sequential-tools` to retain zot's sequential default. The bridge merges only
+this policy into the saved configuration, preserving provider/model, reasoning, instructions
+and tool restrictions. Idle saved conversations adopt the chosen policy on restoration.
+Active restored work is left alone; policy application is deferred until settlement and
+checked before the next bridge prompt. Existing persisted `after` edges are never rewritten.
+External hosts (`--endpoint`) and model probes retain their own scheduling settings.
 
 Each AHP session starts its own continuous host with a private **persistent store** under
 `<settings-directory>/sessions/stores/<storage-id>/` and a temporary runtime socket. On Linux,
@@ -140,6 +155,7 @@ No CORS access is enabled, and API responses use `Cache-Control: no-store`.
 | GET | `/api` | Session count and total AHP connection count |
 | GET | `/api/sessions` | `{ "sessions": [...] }` catalogue |
 | GET | `/api/sessions/:id` | One session, including its TUI attachment command |
+| PUT / PATCH | `/api/sessions/:id/config` | Apply model/provider/reasoning fields atomically; return updated session (200) |
 | POST | `/api/sessions/:id/stop` | Dispose the session (204 on success) |
 | DELETE | `/api/sessions/:id` | Same disposal operation |
 
@@ -160,6 +176,52 @@ Session list and detail responses also report the **running** model configuratio
   and boolean `supportsReasoning`. This describes advertised support, not whether
   reasoning is currently enabled.
 - `reasoning`: zot's current reasoning level; an empty string is preserved.
+
+#### Change the current session's model or reasoning
+
+GET `/api/sessions/:id` remains the read equivalent. PUT and PATCH
+`/api/sessions/:id/config` both use **partial-update semantics**: omitted fields stay as-is.
+The request uses flat string fields, not the GET response's AHP model descriptor:
+
+```sh
+# Apply reasoning immediately, without sending a prompt.
+curl -X PATCH -H "Authorization: Bearer $TOKEN" \
+  -H 'Content-Type: application/json' \
+  -d '{"reasoning":"high"}' \
+  http://127.0.0.1:8765/api/sessions/initial/config
+
+# Select a model in the current provider and change reasoning in one commit.
+curl -X PUT -H "Authorization: Bearer $TOKEN" \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"your-model-id","reasoning":"medium"}' \
+  http://127.0.0.1:8765/api/sessions/initial/config
+```
+
+Optional `provider` selects the **underlying zot provider** (the GET response's
+`model.vendor`, not the bridge provider `"zot"`); supply `model` in the same request when
+switching providers. Reasoning accepts `""`, `off`, `minimum`, `low`, `medium`, `high`,
+`xhigh`, or `max`; `off` is stored as the empty string. Zot validates model/provider
+availability and compatibility; credentials continue to come from zot, never this API.
+
+The bridge snapshots current host configuration, merges only these fields, and sends one
+`conversation.configure` with the conversation's expected revision. It never submits a
+prompt, changes drafts/history/cwd, restarts a host, or changes existing child conversations.
+Unrelated settings (instructions, tools, parallel policy, etc.) are preserved. Updates
+persist in the continuous store and publish `session/metaChanged` to connected AHP clients.
+Model catalogue metadata may refresh asynchronously after a provider switch.
+
+The session must be ready and idle, with no pending messages: active/busy or conflicting
+updates return **409**, missing sessions **404**, unavailable hosts **503**, unsupported
+hosts **501**, and refused permissions **403**. Transport/upstream failures return **502**;
+timeouts **504** have an unknown outcome—GET the session state before retrying. Conflicts
+and timeouts never automatically replay writes. Request JSON must be a single object,
+under 8 KiB, with no nulls, duplicate or unknown keys. Invalid requests return **400**
+(or **415** for a non-JSON content type, **413** for oversized bodies).
+
+This applies to both managed and explicitly attached external conversations, using their
+existing connection permissions. Other conversations on the host are untouched. It does
+not implement client-dispatched `session/configChanged` (a server-authored action), nor
+change the existing AHP turn-time `message.model` selection mechanism.
 
 `supportsVision` is **true**, **false**, or **omitted (unknown)**, not a guessed
 boolean. Explicit zot `supports_vision` metadata takes precedence. Otherwise,
@@ -311,16 +373,61 @@ file writes does not prevent zot's own tools from changing files or executing co
 | Committed assistant tool calls | `chat/toolCallStart` / `chat/toolCallReady` |
 | Task-scoped tool progress/results | `chat/toolCallContentChanged` / `chat/toolCallComplete`; nested progress stays on the parent tool card |
 | Run/task/approval/recovery state | `chat/activityChanged`: queued, thinking, executing tools, waiting, retrying, approval, subagent and recovery status |
-| Usage ledger entries | `chat/usage` (running total for the turn) |
+| Usage ledger entries | `chat/usage`: latest root model request for context; `_meta.turnTokenTotals` for whole-turn consumption, including descendants |
+| `fetchTurns` | Read older durable entries and publish completed pages via `chat/turnsLoaded` |
 | Chain settlement | `chat/turnComplete`, `chat/turnCancelled` or `chat/error` |
 | `chat/turnCancelled` (client) | `conversation.abort`; completion is observed before starting another prompt |
 | `chat/pendingMessageSet` | the next message starts when zot and the changeset scan are idle |
 | `model.list` | the model picker; reasoning models get `off`…`max` |
 
 The adapter speaks newline-delimited `{id, method, params}` frames, not subprocess RPC frames.
-It loads the newest 1000 history entries on initial attachment and watches committed changes,
-with optional RAM previews for streaming. Dropped watches resume from their durable revision;
-expired cursors and disconnected hosts are reported rather than silently retrying submissions.
+It starts with a recent history window based on 1000 entries, aligned to real user-turn
+boundaries, and watches committed changes with optional RAM previews. Older durable history is
+available through `turnsNextCursor` and `fetchTurns`. Dropped watches resume from their durable
+revision; expired cursors and disconnected hosts are reported rather than retrying submissions.
+
+### Older-history pagination
+
+A chat with older visible history advertises `turnsNextCursor`. An authenticated client
+subscribed to that chat requests the next page with:
+
+```json
+{"method":"fetchTurns","params":{"channel":"ahp-chat:/session-id","cursor":"history-opaque-token"}}
+```
+
+Omitting `cursor` opportunistically loads the next older page, if present. Unrecognized or
+cross-chat cursors return `InvalidParams`; expired reset/generation cursors require a new
+subscription snapshot. Recognized repeated requests are idempotent. The result is `{}`;
+before that response, the host publishes `chat/turnsLoaded` containing completed turns ordered
+oldest-first and the next cursor, omitted when exhausted. The official reducer prepends and
+deduplicates turns by stable IDs. Fetching never ends active work or submits a model request.
+Root and read-only child chats both support this flow, including recovered attachments and
+authorized durable attachment resources.
+
+The bridge reads entry positions with `conversation.search`, not guessed prompt text or
+browser-local data. Zot's `More` indicates a truncated snapshot, not deleted history. Reset
+markers remain in durable history. Initial attachment shows only the conversation after the
+latest reset, but its older cursor also advertises retained **pre-reset archived history**.
+Explicit `fetchTurns` can cross reset markers without restoring those messages into zot's
+active model context. Pre-reset completed turns carry
+`message._meta["zot.archivedHistory"] = { archived: true, readOnly: true, resetSequence: N }`.
+Post-reset turns are not marked archived. Historical reset markers separate recovered segments;
+they are never replayed as live resets while publishing an archived page. A newly performed
+reset still invalidates old cursors, clears the current view and advertises the retained archive
+again. Attachments and durable resource access are preserved in archived turns too.
+
+Archived turns are display-only completed history: browsing performs no submit/configure/reset
+writes and cannot resume or cancel an archived turn as active work. HTTP/UI adapters should
+preserve the safe archive marker and label that history appropriately. An initial partial older
+turn is withheld until its complete older page is fetched; unusually large turns may exceed the
+1000-entry soft budget so their actual user boundary and results are not split or lost.
+
+History reads run outside the host lock and connection read loop. Already loaded pages remain
+in authoritative chat state, so fresh clients can receive them; pagination is a shared chat
+window, not a separate per-client history cache. HTTP/UI adapters must preserve
+`turnsNextCursor`, invoke `fetchTurns`, and wait for `chat/turnsLoaded` rather than treating the
+RPC acknowledgement as new history. Their older-history control should prepend while keeping
+the visible scroll anchor. No HTTP-client/UI implementation is included in this bridge.
 
 Activity is derived from committed host state, not guessed from a lack of output. Approval,
 retry and recovery waits remain visible even if text arrives; the bridge only reports these
@@ -330,9 +437,86 @@ commands, read ranges, search queries or delegation summaries when arguments exp
 Live tool progress uses bounded, per-source snapshots: repeated updates and rolling tails do
 not duplicate output, and nested calls update their parent's card without creating orphan
 child cards. Early progress is buffered until its committed tool call is ready. Progress is
-restricted to tasks belonging to the session's conversation. Completed results replace live
-progress, and settlement clears activity. Active attachment snapshots restore available
-progress and activity as well as conversation history.
+restricted to the selected conversation and ownership-verified descendants. Completed results
+replace live progress, and settlement clears activity. Active attachment snapshots restore
+available progress and activity as well as conversation history.
+
+### Delegation visibility
+
+The bridge recursively snapshots and watches owned subagent conversations on the existing
+continuous connection. A checkpoint alone is not sufficient: the child's snapshot must name
+both the exact parent conversation and the owning `call/<run-id>/<call-id>`. Unrelated roots,
+foreign task records and stale previews cannot contribute output or usage.
+
+Delegation cards show **Queued — waiting for <dependency>**, running, approval/retry/recovery
+waits, and nested agent status with model-turn counters. Readable child reasoning, answer
+text, tool names, result text and committed tool-output tails stream into the parent's card;
+child tool arguments and opaque reasoning are not rendered as progress. The chat activity
+also names active descendants, so collapsed tool cards need not look frozen. Invocation
+updates use confirmed ready refreshes compatible with the pinned reducer and restore the
+current content without asking for approval or executing tools again.
+
+Owned children also have **native, subscribable AHP chats**. Each spawning card carries
+`_meta.toolKind: "subagent"`, `subagentChatUri`, task/agent description metadata and
+`progressMessage`, plus a typed `subagent` content reference. The child records the reverse
+edge in `origin: { kind: "tool", chat, toolCallId }`, identifying its **immediate** parent's
+card. Nested children therefore link inside their parent child chat, not all to the root.
+VS Code can open the worker timeline with its own messages, readable reasoning summaries,
+tool cards/inputs/results and live output. Opaque reasoning is never forwarded.
+
+Child chats are read-only: turn submission/cancellation, drafts and queued mutations are
+rejected. Their stable URIs are scoped to the owning AHP session and zot conversation.
+The main chat remains the default, and children use the existing host/watch connection;
+no extra zot processes or prompts are created. Completed transcripts and links remain
+available until the session is disposed. Session/root catalogs include their summaries.
+
+Restoration joins terminal task inputs with exact conversation-owner edges and revalidates
+each snapshot; it does not derive child identities from provider call IDs. Links are omitted
+when historical call IDs are ambiguous or the spawning card is outside loaded history.
+Up to 128 child chats are retained per session, starting with a recent complete-turn window;
+older pages are available through `fetchTurns`.
+A child resnapshot replaces its timeline through `channel/snapshot`; reconnects crossing
+that replacement boundary receive full snapshots rather than stale action replay. Clients
+whose SDK does not expose snapshot notifications must resubscribe/reconnect to reload them.
+
+Observation is bounded to 64 descendants per root run and 16 levels, with 16 KiB progress
+per card; state headers are retained when output tails roll over. Monitoring limits/failures
+are reported explicitly and mark accounting incomplete. Child watches resume independently;
+an expired child cursor falls back to an ownership-verified snapshot and replacement watch.
+Ending observation cancels watches only, never host work.
+
+### Tokens, context and cost
+
+The bridge distinguishes **context occupancy** from **consumption**:
+
+- Native `chat/usage` input/output/cache fields describe the **latest root model request**.
+  Input includes uncached, cache-read and cache-write tokens. Child usage and compaction
+  cannot inflate the root's context window. Fields remain absent when that measurement
+  is unknown.
+- `_meta.turnTokenTotals` contains `{ model, inputTokens, cachedTokens, outputTokens }`
+  rows for whole-turn consumption, including descendants, tool usage and compaction.
+  `_meta.directTurnTokenTotals` excludes descendants. These are the optional keys VS Code
+  reads for aggregate consumption; clients that do not support them may ignore them.
+- `_meta.zot` includes aggregate token counts, cache writes, separately known reasoning
+  tokens, `knownCostUSD`, `unknownAttempts`, `tokensComplete` and `costComplete`.
+  `costUSD` is emitted only for complete accounting. `context` identifies the last root
+  request's prompt tokens and, when advertised, its model window and percentage.
+- Ledger row IDs deduplicate replay; child subtotals replace earlier contributions.
+  A final child snapshot prevents parent/child watch ordering from losing final usage.
+- The management API's `usage` and session `_meta.zot.usage` expose persistent cumulative
+  **root-conversation** usage, even while idle. They are not whole-tree lifetime totals.
+
+Snapshot limitations are explicit: zot supplies lifetime root totals, not historical
+per-turn ledger rows, so an active turn restored after attachment is marked
+`historyIncomplete` rather than assigning earlier turns' tokens to it. Completed
+current-run delegations are recovered through scoped task records. Child snapshot totals
+have no per-model breakdown, so their consumption uses the `unknown` model bucket rather
+than guessing that all earlier requests used the current model.
+
+USD is never placed in VS Code's `_meta.cost` (a model multiplier) or converted to Copilot
+nano-AIU/credits. Zot does not expose authoritative credit billing; a VS Code credit-cost
+widget may therefore remain unavailable. USD subtotals are available in zot metadata and
+the management API, and unknown spend is never silently presented as zero.
 
 This improves AHP presentation without modifying zot. The continuous protocol still does not
 provide standalone-style token-by-token tool-argument previews; tool cards appear when calls
@@ -355,10 +539,44 @@ with a nonempty first line supplies the session title, truncated to 60 character
 
 ### Message attachments
 
-Local file attachments are passed to zot as paths in the prompt, with any selection included;
-zot must read the files itself. Embedded text attachments are inlined in the prompt, and embedded
-images are decoded and passed to zot as images. Invalid base64 image data is silently omitted.
-Other resource URIs are passed as references rather than fetched by the host.
+Continuous sessions preserve the structured AHP `Message.attachments`, including attachment-only
+messages. Embedded resources remain inline with their original base64 bytes, labels, MIME types,
+display/range/selection fields, completion `_meta`, and additional attachment fields. Invalid
+base64, unsupported attachment kinds, and messages exceeding 16 attachments or 1 MiB of decoded
+attachment content are rejected rather than silently losing content.
+
+Resource attachments are captured through the host's authorized resource handler before the
+message is accepted. Their source URI is replaced with an opaque immutable `zot-attachment:/…`
+reference; labels and relevant fields are preserved. The referenced bytes/MIME are stored with
+the message and remain readable after restart even if the original file is removed. No browser
+`blob:` URLs, client-local paths, arbitrary HTTP fetches, or temporary content references are
+retained. Clients must send local browser files as embedded content unless they already exist
+as readable resources on this host. `resourceRead`/`resourceResolve` require subscription to the
+owning chat or session, and attachment resources are read-only. Reads support byte ranges.
+
+Zot's actual stored user entries contain `content`, `images` (`mime_type` and base64 `data`),
+and a stable `submission_id`; they do not contain the original AHP attachment structure. The
+bridge therefore syncs a private versioned message record **before** zot admission, keyed by
+conversation and request identity, then binds it to the actual zot submission. A crash before
+binding is recovered through `submission.get`, not by interpreting `promptFor()` text. The
+record preserves the original AHP message/turn identity plus captured resource content.
+
+The CLI stores these records under `<settings-directory>/attachments/` (0700 directories,
+0600 files, atomic synced writes). Managed library sessions without an explicit attachment
+directory use their persistent store's `ahp-messages/`; ephemeral stores remain ephemeral.
+Library callers attaching external hosts must set `bridge.Options.AttachmentDir` to a stable
+private directory. External metadata uses conversation/submission/request identities, not
+rotating socket paths. Explicit owned-store disposal also removes its attachment metadata;
+external detachment preserves metadata for reattachment.
+
+Live subscribers, fresh chat snapshots, reconnects, root history restoration, and child-chat
+restoration receive the structured message rather than only model-input text. Recovery never
+resubmits messages or executes model turns. The model receives embedded image bytes and inlined
+document content; captured resource bytes are resolved for that input without changing the
+canonical AHP attachment. Provider history created before this preservation was enabled cannot
+recover original labels or document metadata: only actually stored image bytes/MIME can be
+exposed, with generic image labels. Documents are never guessed from transformed prompt text.
+Drafts and the bridge's existing non-durable pending-message queue semantics are unchanged.
 
 ### Folder browsing and selection
 
@@ -473,8 +691,10 @@ The following workarounds match pi-ahp's and apply when the client identifies as
 ## Limitations
 
 - **Restoration is not an exact AHP snapshot.** Managed sessions retain identity, title,
-  creation time and zot conversation data, but history import is limited to the newest 1000
-  entries. Replayed AHP turn IDs/timestamps are regenerated. Drafts, bridge-local deferred
+  creation time and zot conversation data. Initial history is a recent complete-turn window;
+  older history is loaded on demand through `fetchTurns`. Native-entry IDs produce stable turn
+  IDs, and bridge-preserved messages retain their original AHP IDs; timestamps may be regenerated.
+  Drafts, bridge-local deferred
   work, connections and changeset baselines are not persisted; changesets get a new baseline
   on restoration. A managed host crash restarts against its saved conversation on the next
   prompt. Missed history during a host disconnection is not imported into an existing AHP

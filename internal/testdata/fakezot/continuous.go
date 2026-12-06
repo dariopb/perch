@@ -47,15 +47,17 @@ type contStoredConversation struct {
 type contStore struct {
 	Revision      uint64                            `json:"revision"`
 	Conversations map[string]contStoredConversation `json:"conversations"`
+	Submissions   map[string]map[string]any         `json:"submissions,omitempty"`
 }
 
 type contServer struct {
-	store    string
-	mu       sync.Mutex
-	revision uint64
-	convs    map[string]*contConversation
-	clients  map[*contConn]bool
-	commits  []map[string]any
+	store       string
+	mu          sync.Mutex
+	revision    uint64
+	convs       map[string]*contConversation
+	clients     map[*contConn]bool
+	commits     []map[string]any
+	submissions map[string]map[string]any
 }
 
 func (s *contServer) load() error {
@@ -74,6 +76,7 @@ func (s *contServer) load() error {
 		return err
 	}
 	s.revision = saved.Revision
+	s.submissions = saved.Submissions
 	for id, c := range saved.Conversations {
 		s.convs[id] = &contConversation{id: c.ID, config: c.Config, entries: c.Entries, revision: c.Revision}
 	}
@@ -86,7 +89,7 @@ func (s *contServer) save() {
 	if s.store == "" {
 		return
 	}
-	saved := contStore{Revision: s.revision, Conversations: map[string]contStoredConversation{}}
+	saved := contStore{Revision: s.revision, Conversations: map[string]contStoredConversation{}, Submissions: s.submissions}
 	for id, c := range s.convs {
 		saved.Conversations[id] = contStoredConversation{ID: c.id, Config: c.config, Entries: c.entries, Revision: c.revision}
 	}
@@ -120,6 +123,17 @@ func (s *contServer) save() {
 
 func cop(key string, value any) map[string]any { return map[string]any{"key": key, "value": value} }
 func (s *contServer) commit(ops ...map[string]any) {
+	if s.submissions == nil {
+		s.submissions = map[string]map[string]any{}
+	}
+	for _, op := range ops {
+		key, _ := op["key"].(string)
+		if strings.HasPrefix(key, "submission/") {
+			if value, ok := op["value"].(map[string]any); ok {
+				s.submissions[strings.TrimPrefix(key, "submission/")] = value
+			}
+		}
+	}
 	s.revision++
 	s.save()
 	cm := map[string]any{"revision": s.revision, "operations": ops}
@@ -131,7 +145,7 @@ func (s *contServer) commit(ops ...map[string]any) {
 	}
 }
 func (s *contServer) conversation(c *contConversation) map[string]any {
-	return map[string]any{"id": c.id, "revision": c.revision, "config": c.config}
+	return map[string]any{"id": c.id, "revision": c.revision, "entry_sequence": len(c.entries), "config": c.config}
 }
 func (s *contServer) snapshot(c *contConversation) map[string]any {
 	snap := map[string]any{"revision": s.revision, "conversation": s.conversation(c), "entries": c.entries}
@@ -245,8 +259,53 @@ func (s *contServer) serve(conn net.Conn) {
 			if conv == nil {
 				fail("not found")
 			} else {
-				reply(s.snapshot(conv))
+				snap := s.snapshot(conv)
+				limit, _ := p["limit"].(float64)
+				if limit > 0 && len(conv.entries) > int(limit) {
+					snap["entries"] = conv.entries[len(conv.entries)-int(limit):]
+					snap["more"] = true
+				}
+				reply(snap)
 			}
+		case "conversation.search":
+			cid, _ := p["conversation_id"].(string)
+			target := s.convs[cid]
+			if target == nil {
+				fail("not found")
+				break
+			}
+			cursor, _ := p["cursor"].(map[string]any)
+			after, _ := cursor["sequence"].(float64)
+			limit, _ := p["limit"].(float64)
+			if limit <= 0 {
+				limit = 100
+			}
+			types := map[string]bool{}
+			for _, value := range func() []any { v, _ := p["types"].([]any); return v }() {
+				if typ, ok := value.(string); ok {
+					types[typ] = true
+				}
+			}
+			var hits []any
+			more := false
+			next := map[string]any{}
+			for index, entry := range target.entries {
+				seq := index + 1
+				if float64(seq) <= after {
+					continue
+				}
+				typ, _ := entry["type"].(string)
+				if len(types) > 0 && !types[typ] || len(types) == 0 && typ == "context" {
+					continue
+				}
+				if len(hits) >= int(limit) {
+					more = true
+					break
+				}
+				hits = append(hits, map[string]any{"owner": cid, "sequence": seq, "entry": entry})
+				next = map[string]any{"owner": cid, "sequence": seq}
+			}
+			reply(map[string]any{"revision": s.revision, "hits": hits, "next": next, "more": more})
 		case "conversation.watch":
 			c.watches[req.ID] = id
 			reply(map[string]any{"watch_id": req.ID})
@@ -271,12 +330,27 @@ func (s *contServer) serve(conn net.Conn) {
 				s.commit(cop("conversation/"+id, s.conversation(conv)))
 				reply(s.conversation(conv))
 			}
+		case "conversation.reset":
+			if conv == nil {
+				fail("not found")
+			} else if conv.busy {
+				fail("busy")
+			} else {
+				s.commit(s.entry(conv, "reset", "reset", "", nil))
+				reply(map[string]any{})
+			}
 		case "conversation.abort":
 			if conv.busy {
 				close(conv.cancel)
 				conv.busy = false
 			}
 			reply(map[string]any{})
+		case "submission.get":
+			if value, ok := s.submissions[id]; ok {
+				reply(value)
+			} else {
+				fail("not found")
+			}
 		case "conversation.submit":
 			if conv.busy {
 				fail("busy")
@@ -287,7 +361,16 @@ func (s *contServer) serve(conn net.Conn) {
 			msg, _ := p["content"].(string)
 			request, _ := p["request_id"].(string)
 			sub := fmt.Sprintf("sub-%d", s.revision+1)
-			s.commit(cop("submission/"+sub, map[string]any{"id": sub, "conversation_id": id, "request_id": request, "state": "running"}), s.entry(conv, "user", msg, sub, nil), cop("chain/"+id, map[string]any{"conversation_id": id, "run_id": sub, "submissions": []string{sub}}))
+			entry := s.entry(conv, "user", msg, sub, nil)
+			entry["value"].(map[string]any)["images"] = p["images"]
+			s.commit(cop("submission/"+sub, map[string]any{"id": sub, "conversation_id": id, "request_id": request, "state": "running"}), entry, cop("chain/"+id, map[string]any{"conversation_id": id, "run_id": sub, "submissions": []string{sub}}))
+			if path := os.Getenv("FAKECONT_SUBMIT_LOG"); path != "" {
+				f, _ := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
+				if f != nil {
+					fmt.Fprintln(f, id, request)
+					f.Close()
+				}
+			}
 			// Deliberately emit admission before the response to exercise races.
 			reply(map[string]any{"id": sub, "conversation_id": id, "state": "running"})
 			go s.run(conv, sub, request, msg, conv.cancel)

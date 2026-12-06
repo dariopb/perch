@@ -86,6 +86,7 @@ type config struct {
 	serverName, agentName                                               string
 	port                                                                int
 	noToken, debug                                                      bool
+	sequentialTools                                                     bool
 	zotArgs                                                             []string
 }
 
@@ -111,6 +112,7 @@ func command(zotArgs []string, serve func(context.Context, config) error) *cli.C
 			&cli.StringFlag{Name: "cwd", Usage: "Working directory (for external hosts, must match their local project)"},
 			&cli.StringFlag{Name: "zot", Value: "zot", Usage: "Zot executable for managed hosts and printed TUI commands"},
 			&cli.BoolFlag{Name: "debug", Usage: "Log AHP messages and actions (may contain sensitive data)"},
+			&cli.BoolFlag{Name: "sequential-tools", Usage: "Run managed tool rounds sequentially instead of the parallel default (all tools, including subagents)"},
 			&cli.StringFlag{Name: "endpoint", Usage: "Attach to an existing continuous Unix socket or host:port; never stop its host"},
 			&cli.StringFlag{Name: "endpoint-token-file", Usage: "Private file containing the external host token (one token, not the server role map)"},
 			&cli.StringFlag{Name: "endpoint-tls-ca", Usage: "CA bundle for TLS 1.3 to an external TCP host"},
@@ -121,7 +123,7 @@ func command(zotArgs []string, serve func(context.Context, config) error) *cli.C
 			if cmd.Args().Len() != 0 {
 				return errors.New("unexpected positional arguments; put zot flags after --")
 			}
-			cfg := config{serverName: cmd.String("server-name"), agentName: cmd.String("agent-name"), host: cmd.String("host"), port: cmd.Int("port"), noToken: cmd.Bool("no-token"), cwd: cmd.String("cwd"), zot: cmd.String("zot"), debug: cmd.Bool("debug"), endpoint: cmd.String("endpoint"), tokenFile: cmd.String("endpoint-token-file"), tlsCA: cmd.String("endpoint-tls-ca"), conversation: cmd.String("conversation"), workspace: cmd.String("workspace"), zotArgs: zotArgs}
+			cfg := config{serverName: cmd.String("server-name"), agentName: cmd.String("agent-name"), host: cmd.String("host"), port: cmd.Int("port"), noToken: cmd.Bool("no-token"), cwd: cmd.String("cwd"), zot: cmd.String("zot"), debug: cmd.Bool("debug"), sequentialTools: cmd.Bool("sequential-tools"), endpoint: cmd.String("endpoint"), tokenFile: cmd.String("endpoint-token-file"), tlsCA: cmd.String("endpoint-tls-ca"), conversation: cmd.String("conversation"), workspace: cmd.String("workspace"), zotArgs: zotArgs}
 			if err := cfg.validate(); err != nil {
 				return err
 			}
@@ -141,6 +143,9 @@ func (c config) validate() error {
 	}
 	if c.conversation != "" && c.workspace != "" {
 		return errors.New("--conversation and --workspace are mutually exclusive")
+	}
+	if c.endpoint != "" && c.sequentialTools {
+		return errors.New("--sequential-tools configures managed sessions only; an external host retains its scheduling policy")
 	}
 	if c.endpoint != "" && len(c.zotArgs) != 0 {
 		return errors.New("zot flags after -- configure managed hosts only; an external host is configured separately")
@@ -268,7 +273,7 @@ func run(ctx context.Context, cfg config) error {
 	if reasoning == "" {
 		reasoning = "off"
 	}
-	b := bridge.New(h, bridge.Options{AgentName: cfg.agentName, SessionsDir: sessionsDir, Zot: zopts, Endpoint: endpoint, EndpointToken: endpointToken, EndpointTokenFile: tokenFile, EndpointTLSCA: tlsCA, Conversation: cfg.conversation, Workspace: cfg.workspace, DefaultCWD: cwd, DefaultModel: state.Model, DefaultReasoning: reasoning, Logf: logger.Printf})
+	b := bridge.New(h, bridge.Options{AgentName: cfg.agentName, SessionsDir: sessionsDir, AttachmentDir: filepath.Join(filepath.Dir(path), "attachments"), Zot: zopts, SequentialTools: cfg.sequentialTools, Endpoint: endpoint, EndpointToken: endpointToken, EndpointTokenFile: tokenFile, EndpointTLSCA: tlsCA, Conversation: cfg.conversation, Workspace: cfg.workspace, DefaultCWD: cwd, DefaultModel: state.Model, DefaultReasoning: reasoning, Logf: logger.Printf})
 	defer b.Shutdown()
 	srv := &ahphost.WebSocketServer{Host: h, Token: token}
 	addr := net.JoinHostPort(st.Host, strconv.Itoa(st.Port))
