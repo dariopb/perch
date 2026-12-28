@@ -3,8 +3,8 @@ package bridge_test
 import (
 	"testing"
 
-	"github.com/dariopb/zot-ahp/internal/zotcontinuous"
-	"github.com/dariopb/zot-ahp/internal/zotrpc"
+	"github.com/dariopb/perch/internal/zotcontinuous"
+	"github.com/dariopb/perch/internal/zotrpc"
 )
 
 func TestSchedulingPolicyDefersUntilActiveTurnSettles(t *testing.T) {

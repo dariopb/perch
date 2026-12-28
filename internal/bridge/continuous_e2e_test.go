@@ -10,10 +10,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/dariopb/zot-ahp/internal/ahphost"
-	"github.com/dariopb/zot-ahp/internal/bridge"
-	"github.com/dariopb/zot-ahp/internal/zotcontinuous"
-	"github.com/dariopb/zot-ahp/internal/zotrpc"
+	"github.com/dariopb/perch/internal/ahphost"
+	"github.com/dariopb/perch/internal/bridge"
+	"github.com/dariopb/perch/internal/zotcontinuous"
+	"github.com/dariopb/perch/internal/zotrpc"
 	"github.com/microsoft/agent-host-protocol/clients/go/ahptypes"
 )
 
@@ -40,7 +40,7 @@ func continuousEnv(t *testing.T, opts bridge.Options) (*env, <-chan string) {
 		}
 	}
 	info := bridge.AgentInfo(zotrpc.State{Provider: "fakeprov", Model: opts.DefaultModel}, []zotrpc.Model{{ID: opts.DefaultModel, Provider: "fakeprov"}})
-	h := ahphost.New(ahphost.Options{ServerName: "zot-ahp", Resources: &ahphost.LocalFiles{}, Logf: logf}, []ahptypes.AgentInfo{info})
+	h := ahphost.New(ahphost.Options{ServerName: "perch", Resources: &ahphost.LocalFiles{}, Logf: logf}, []ahptypes.AgentInfo{info})
 	b := bridge.New(h, opts)
 	srv := &ahphost.WebSocketServer{Host: h, Token: token}
 	ln, err := srv.Listen("127.0.0.1:0")

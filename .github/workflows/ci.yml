@@ -1,0 +1,35 @@
+name: checks
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Formatting and module
+        run: |
+          test -z "$(gofmt -l .)"
+          go mod tidy -diff
+      - name: Vet
+        run: go vet ./...
+      - name: Go tests
+        run: go test -race ./...
+      - name: Browser module tests
+        run: node --test pkg/webui/tests/*.mjs
+      - name: Build both binaries and embedding example
+        run: |
+          go build -o "$RUNNER_TEMP/perch" ./cmd/perch
+          go build -o "$RUNNER_TEMP/perch-client" ./cmd/perch-client
+          go build -o "$RUNNER_TEMP/embedded-example" ./examples/embedded

@@ -5,7 +5,7 @@ import (
 	"reflect"
 	"testing"
 
-	"github.com/dariopb/zot-ahp/internal/zotrpc"
+	"github.com/dariopb/perch/internal/zotrpc"
 )
 
 func runProjection(s Snapshot, commits ...commit) []zotrpc.Event {

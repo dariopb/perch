@@ -119,7 +119,7 @@ type Options struct {
 	Resources ResourceHandler
 	Logf      func(format string, args ...any)
 	Debug     bool
-	// ClientToolsExecutable is the zot-ahp executable used for private agent
+	// ClientToolsExecutable is the perch executable used for private agent
 	// adapters. Empty uses the current executable (the CLI's default).
 	ClientToolsExecutable string
 }

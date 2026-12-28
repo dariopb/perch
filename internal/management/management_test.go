@@ -8,7 +8,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/dariopb/zot-ahp/internal/bridge"
+	"github.com/dariopb/perch/internal/bridge"
 )
 
 type fakeBackend struct {

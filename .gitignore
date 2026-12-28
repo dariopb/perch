@@ -1,2 +1,7 @@
 /bin/
-/zot-ahp
+/perch
+/perch-client
+/config.yaml
+/token.txt
+/go.work
+/go.work.sum

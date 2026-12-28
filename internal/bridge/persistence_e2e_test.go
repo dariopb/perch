@@ -6,7 +6,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/dariopb/zot-ahp/internal/bridge"
+	"github.com/dariopb/perch/internal/bridge"
 )
 
 func TestDurableManagedStartupShutdownAndDispose(t *testing.T) {

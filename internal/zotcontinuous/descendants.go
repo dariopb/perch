@@ -9,7 +9,7 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/dariopb/zot-ahp/internal/zotrpc"
+	"github.com/dariopb/perch/internal/zotrpc"
 )
 
 // Descendants use separate, read-only watches on the existing connection. A

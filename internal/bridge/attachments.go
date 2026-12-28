@@ -9,9 +9,9 @@ import (
 	"mime"
 	"strings"
 
-	"github.com/dariopb/zot-ahp/internal/ahphost"
-	"github.com/dariopb/zot-ahp/internal/zotcontinuous"
-	"github.com/dariopb/zot-ahp/internal/zotrpc"
+	"github.com/dariopb/perch/internal/ahphost"
+	"github.com/dariopb/perch/internal/zotcontinuous"
+	"github.com/dariopb/perch/internal/zotrpc"
 	"github.com/microsoft/agent-host-protocol/clients/go/ahptypes"
 )
 

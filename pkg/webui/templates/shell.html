@@ -1,0 +1,46 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, interactive-widget=resizes-content">
+<meta name="ahp-base-path" content="{{.Base}}">
+<title>Perch | Agent Host Protocol</title>
+<link rel="icon" type="image/png" href="{{.Base}}assets/perch.png">
+<link rel="stylesheet" href="{{.Base}}assets/css/app.css">
+<script type="module" src="{{.Base}}assets/js/app.js"></script>
+</head>
+<body>
+<section id="login" hidden>
+<div class="login-layout">
+<img class="login-logo" src="{{.Base}}assets/perch.png" alt="Perch" width="1254" height="1254">
+<form id="login-form"><h1>Sign in</h1><label>HTTP access token <input id="login-token" type="password" required autocomplete="off"></label><button>Sign in</button><p>This is the HTTP access token, not an upstream host credential.</p><p id="login-notice" role="status" aria-live="polite"></p></form>
+</div>
+</section>
+<div id="workspace" class="workspace-layout" data-nav-open="false" hidden>
+<button id="sidebar-toggle" type="button" aria-label="Open navigation" aria-controls="sidebar" aria-expanded="false" hidden>☰</button>
+<button id="sidebar-backdrop" type="button" aria-label="Close navigation" tabindex="-1" hidden></button>
+<div id="session-attention" class="session-attention" role="status" aria-live="polite" aria-label="Sessions needing input" hidden></div>
+<aside id="sidebar" class="sidebar" aria-label="Hosts and sessions" tabindex="-1" hidden inert>
+<div class="sidebar-brand"><small>Perch</small><button id="sidebar-close" type="button" aria-label="Close navigation">×</button></div>
+<header class="hosts-heading"><h1 id="hosts-heading">Hosts</h1><p id="hosts-summary" role="status" aria-live="polite">0 saved · 0 connected</p></header>
+<div id="host-cards" aria-labelledby="hosts-heading"></div>
+<button id="add-host" class="add-host" type="button">+ Add host</button>
+<div class="host-target"><label>Current host <select id="hosts"></select></label>
+<details id="host-advanced"><summary>Host actions</summary><div class="details-body"><p id="host-status"></p><div class="actions"><button id="edit-host" type="button">Edit</button><button id="connect" type="button">Connect</button><button id="disconnect" type="button">Disconnect</button><button id="delete-host" type="button" class="danger">Remove</button></div></div></details></div>
+<section class="sessions-panel" aria-labelledby="sessions-heading"><div class="section-heading"><h2 id="sessions-heading">Sessions</h2><button id="new-session" class="primary" type="button" disabled>+ New session</button></div><div id="sessions" class="sessions-container"></div>
+<details class="session-controls"><summary>Chat and session options</summary><div class="details-body"><label>Chat <select id="chats"></select></label><p id="session-status"></p><div class="actions"><button id="patch-session" type="button" disabled>Configure</button><button id="dispose-session" type="button" class="danger" disabled>Dispose remotely</button></div></div></details></section>
+<details id="settings-panel"><summary>Settings</summary><div class="details-body"><label>Theme <select id="theme"><option value="system">System</option><option value="dark">Dark</option><option value="light">Light</option></select></label><div class="actions"><button id="refresh" type="button">Refresh</button><button id="logout" type="button" hidden>Sign out</button></div></div></details>
+</aside>
+<main id="timeline" class="chat-view" aria-label="Conversation" tabindex="-1">
+<section class="chat-header"><h1 id="session-title" tabindex="-1">Select a session</h1><p id="chat-title" hidden></p></section>
+<div id="history-controls" hidden><button id="load-older" type="button" disabled>Load older turns</button><p id="history-status" role="status" hidden></p></div>
+<div id="turns" class="chat-timeline" aria-label="Turns"></div>
+<button id="latest" type="button" hidden>Jump to latest</button>
+<details id="queue-panel" hidden><summary id="queue-summary">Pending messages</summary><div id="queue"></div><small>Move queued messages up or down; ordering and removal are upstream operations. Steering is separate.</small></details>
+<details id="status-panel"><summary>Status and notices</summary><p id="notice" role="status" aria-live="polite">Connecting to application…</p></details>
+<form id="composer" class="composer"><textarea id="draft" rows="3" aria-label="Message" disabled></textarea><div id="draft-attachments" aria-label="Draft attachments" hidden></div><p id="attachment-status" role="status" hidden></p><input id="attachment-files" type="file" accept="image/*,.pdf,.txt,.md,.csv,.json,.yaml,.yml,.xml,.log,.doc,.docx,.rtf" multiple hidden><input id="attachment-camera" type="file" accept="image/*" capture="environment" hidden><div class="actions"><button id="session-model" type="button" class="composer-picker" aria-label="Model unavailable" disabled></button><button id="session-reasoning" type="button" class="composer-picker" aria-label="Reasoning unavailable" disabled></button><button id="context-usage" type="button" class="composer-picker" aria-haspopup="dialog" hidden></button><div class="turn-submit-actions"><label><select id="mode" aria-label="Turn mode"><option value="send">New turn</option><option value="steer">Steer active turn</option><option value="queue">Queue follow-up</option></select></label><div class="submit-actions"><button id="send" class="primary" disabled>Submit</button><button id="attach-file" type="button" class="attach-file" aria-label="Attach photo or document" title="Attach photo or document" disabled>+</button></div></div><button id="recover-draft" type="button" hidden>Recover failed draft</button><button id="cancel" type="button" disabled hidden>Cancel turn</button><button id="resume" type="button" disabled hidden>Resume</button></div><details id="advanced-panel"><summary>Advanced turn options</summary><div class="actions"><button id="session-permissions" type="button" class="composer-picker" aria-label="Permissions unavailable" disabled></button><button id="load-older-menu" type="button" disabled>Load older chat entries</button><button id="session-files" type="button" disabled>File explorer…</button><button id="session-changes" type="button" disabled>Review changes…</button><button id="completions" type="button" disabled>Request completions…</button></div></details></form>
+</main></div>
+<div id="context-popover" class="context-details context-popover" role="tooltip" hidden></div>
+<dialog id="dialog" aria-labelledby="dialog-title"><form id="dialog-form"><h2 id="dialog-title"></h2><div id="dialog-fields"></div><p id="dialog-error" role="alert"></p><div class="actions"><button type="button" id="dialog-close">Close</button><button id="dialog-submit">Submit</button></div></form></dialog>
+<noscript>This interface requires JavaScript. No external scripts or CDNs are used.</noscript>
+</body></html>

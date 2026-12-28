@@ -53,7 +53,7 @@ func (h *Host) StoreContentsLocked(owner URI, blobs map[URI][]byte) error {
 		dir := h.contentDirs[owner]
 		if dir == "" {
 			var err error
-			dir, err = os.MkdirTemp("", "zot-ahp-content-*")
+			dir, err = os.MkdirTemp("", "perch-content-*")
 			if err != nil {
 				return err
 			}

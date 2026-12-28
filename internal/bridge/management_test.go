@@ -3,9 +3,9 @@ package bridge_test
 import (
 	"testing"
 
-	"github.com/dariopb/zot-ahp/internal/bridge"
-	"github.com/dariopb/zot-ahp/internal/zotcontinuous"
-	"github.com/dariopb/zot-ahp/internal/zotrpc"
+	"github.com/dariopb/perch/internal/bridge"
+	"github.com/dariopb/perch/internal/zotcontinuous"
+	"github.com/dariopb/perch/internal/zotrpc"
 )
 
 func TestManagementStopExternalOnlyDetaches(t *testing.T) {

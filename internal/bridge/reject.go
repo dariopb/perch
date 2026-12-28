@@ -9,7 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/dariopb/zot-ahp/internal/ahphost"
+	"github.com/dariopb/perch/internal/ahphost"
 	"github.com/microsoft/agent-host-protocol/clients/go/ahptypes"
 )
 
@@ -146,7 +146,7 @@ func checkRestore(root string, r restoreFile, current *fileSnapshot) error {
 }
 
 func writeRestored(root string, r restoreFile, current *fileSnapshot) error {
-	f, err := os.CreateTemp(filepath.Dir(r.path), ".zot-ahp-restore-*")
+	f, err := os.CreateTemp(filepath.Dir(r.path), ".perch-restore-*")
 	if err != nil {
 		return err
 	}

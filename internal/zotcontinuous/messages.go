@@ -8,7 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 
-	"github.com/dariopb/zot-ahp/internal/zotrpc"
+	"github.com/dariopb/perch/internal/zotrpc"
 )
 
 func (c *Client) PrepareUserMessage(turn string, message json.RawMessage, resources map[string]zotrpc.MessageResource) (string, error) {

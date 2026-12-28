@@ -4,7 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 
-	"github.com/dariopb/zot-ahp/internal/zotrpc"
+	"github.com/dariopb/perch/internal/zotrpc"
 	"github.com/microsoft/agent-host-protocol/clients/go/ahptypes"
 )
 

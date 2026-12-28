@@ -3,7 +3,7 @@ package bridge
 import (
 	"testing"
 
-	"github.com/dariopb/zot-ahp/internal/zotrpc"
+	"github.com/dariopb/perch/internal/zotrpc"
 )
 
 func TestAttachCommand(t *testing.T) {

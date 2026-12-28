@@ -6,8 +6,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/dariopb/zot-ahp/internal/ahphost"
-	"github.com/dariopb/zot-ahp/internal/copilotacp"
+	"github.com/dariopb/perch/internal/ahphost"
+	"github.com/dariopb/perch/internal/copilotacp"
 	"github.com/microsoft/agent-host-protocol/clients/go/ahp"
 )
 

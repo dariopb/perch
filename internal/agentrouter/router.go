@@ -6,8 +6,8 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/dariopb/zot-ahp/internal/ahphost"
-	"github.com/dariopb/zot-ahp/internal/bridge"
+	"github.com/dariopb/perch/internal/ahphost"
+	"github.com/dariopb/perch/internal/bridge"
 	"github.com/microsoft/agent-host-protocol/clients/go/ahptypes"
 )
 

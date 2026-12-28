@@ -6,7 +6,7 @@ import (
 	"errors"
 	"reflect"
 
-	"github.com/dariopb/zot-ahp/internal/zotrpc"
+	"github.com/dariopb/perch/internal/zotrpc"
 )
 
 var ErrConversationBusy = errors.New("continuous conversation is busy")

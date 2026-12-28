@@ -21,7 +21,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/dariopb/zot-ahp/internal/zotrpc"
+	"github.com/dariopb/perch/internal/zotrpc"
 )
 
 type Options struct {
@@ -111,7 +111,7 @@ func Open(ctx context.Context, opts Options) (*Client, error) {
 				return nil, err
 			}
 		}
-		dir, err := os.MkdirTemp("", "zot-ahp-host-*")
+		dir, err := os.MkdirTemp("", "perch-host-*")
 		if err != nil {
 			return nil, err
 		}

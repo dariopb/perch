@@ -13,8 +13,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/dariopb/zot-ahp/internal/zotcontinuous"
-	"github.com/dariopb/zot-ahp/internal/zotrpc"
+	"github.com/dariopb/perch/internal/zotcontinuous"
+	"github.com/dariopb/perch/internal/zotrpc"
 )
 
 // Opt-in smoke test with the installed Zot binary, a real continuous worker,
@@ -24,8 +24,8 @@ func TestRealZotCallsClientTool(t *testing.T) {
 	if binary == "" {
 		t.Skip("set ZOT_AHP_TEST_ZOT to a Zot executable")
 	}
-	helper := filepath.Join(t.TempDir(), "zot-ahp")
-	if out, err := exec.Command("go", "build", "-o", helper, "../../cmd/zot-ahp").CombinedOutput(); err != nil {
+	helper := filepath.Join(t.TempDir(), "perch")
+	if out, err := exec.Command("go", "build", "-o", helper, "../../cmd/perch").CombinedOutput(); err != nil {
 		t.Fatalf("build helper: %v %s", err, out)
 	}
 	h, c, session, chat := toolTestHost(t)

@@ -11,7 +11,7 @@ import (
 	"strings"
 	"unicode/utf8"
 
-	"github.com/dariopb/zot-ahp/internal/ahphost"
+	"github.com/dariopb/perch/internal/ahphost"
 	"github.com/microsoft/agent-host-protocol/clients/go/ahptypes"
 )
 

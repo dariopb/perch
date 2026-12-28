@@ -5,7 +5,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/dariopb/zot-ahp/internal/zotrpc"
+	"github.com/dariopb/perch/internal/zotrpc"
 )
 
 func TestReadableCommittedSummariesAreForwardedWithoutOpaqueReasoning(t *testing.T) {

@@ -7,7 +7,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/dariopb/zot-ahp/internal/clienttools"
+	"github.com/dariopb/perch/internal/clienttools"
 )
 
 func TestMCPAdapterCancellation(t *testing.T) {

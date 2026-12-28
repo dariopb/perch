@@ -1,9 +1,9 @@
 # Agent usage reporting contract
 
-All agent adapters served by zot-ahp must use the same AHP locations and
+All agent adapters served by perch must use the same AHP locations and
 semantics below. These rules apply to direct AHP clients, not just the optional
 HTTP/browser client. `contextUsage` and the aggregate metadata keys are
-zot-ahp extensions, **not fields standardized by AHP v1.1.0**.
+perch extensions, **not fields standardized by AHP v1.1.0**.
 
 ## Context occupancy: session `_meta.contextUsage`
 

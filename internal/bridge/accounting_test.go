@@ -5,9 +5,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/dariopb/zot-ahp/internal/agentusage"
-	"github.com/dariopb/zot-ahp/internal/ahphost"
-	"github.com/dariopb/zot-ahp/internal/zotrpc"
+	"github.com/dariopb/perch/internal/agentusage"
+	"github.com/dariopb/perch/internal/ahphost"
+	"github.com/dariopb/perch/internal/zotrpc"
 	"github.com/microsoft/agent-host-protocol/clients/go/ahptypes"
 )
 

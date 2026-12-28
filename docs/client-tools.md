@@ -1,7 +1,7 @@
 # AHP client-provided tools
 
 Client tools are session-scoped tools **implemented by an AHP client**, not by
-zot-ahp. Both bridge-managed Zot sessions and Copilot ACP sessions can discover
+perch. Both bridge-managed Zot sessions and Copilot ACP sessions can discover
 and invoke them. No separate helper installation is needed: the server binary
 also implements its private agent adapters.
 
@@ -134,7 +134,7 @@ be represented directly; the bridge does not fetch arbitrary referenced URIs.
   registrations for them are rejected. `--no-tools` and agent-specific policies
   may intentionally disable access to tools.
 - Embedders must set `ahphost.Options.ClientToolsExecutable` to a built
-  `zot-ahp` executable. The CLI defaults to its own executable.
+  `perch` executable. The CLI defaults to its own executable.
 
 Tests cover ownership, session isolation, completion, withdrawal, timeout,
 turn termination, both adapter protocols, and an ACP agent invoking the real
@@ -157,8 +157,8 @@ the test rather than being automatically approved.
 
 ```sh
 ZOT_AHP_TEST_LIVE_URL=ws://127.0.0.1:8765/ahp-bridge \
-ZOT_AHP_TEST_LIVE_SETTINGS="$HOME/.config/zot-ahp/settings.json" \
-go test ./cmd/zot-ahp -run '^TestLiveClientTools$' -count=1 -v -timeout=6m
+ZOT_AHP_TEST_LIVE_SETTINGS="$HOME/.config/perch/settings.json" \
+go test ./cmd/perch -run '^TestLiveClientTools$' -count=1 -v -timeout=6m
 ```
 
 Use the host's actual listening address. The optional settings path supplies

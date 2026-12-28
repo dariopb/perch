@@ -12,9 +12,9 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/dariopb/zot-ahp/internal/ahphost"
-	"github.com/dariopb/zot-ahp/internal/bridge"
-	"github.com/dariopb/zot-ahp/internal/zotrpc"
+	"github.com/dariopb/perch/internal/ahphost"
+	"github.com/dariopb/perch/internal/bridge"
+	"github.com/dariopb/perch/internal/zotrpc"
 	"github.com/microsoft/agent-host-protocol/clients/go/ahp"
 	"github.com/microsoft/agent-host-protocol/clients/go/ahptypes"
 )

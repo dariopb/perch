@@ -158,7 +158,7 @@ func (h *Host) ClientToolsExtensionLocked(session URI) (string, error) {
 	if s.extension != "" {
 		return s.extension, nil
 	}
-	dir, err := os.MkdirTemp("", "zot-ahp-tools-")
+	dir, err := os.MkdirTemp("", "perch-tools-")
 	if err != nil {
 		return "", err
 	}

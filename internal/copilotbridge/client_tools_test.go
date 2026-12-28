@@ -8,15 +8,15 @@ import (
 	"testing"
 	"time"
 
-	"github.com/dariopb/zot-ahp/internal/ahphost"
-	"github.com/dariopb/zot-ahp/internal/copilotacp"
+	"github.com/dariopb/perch/internal/ahphost"
+	"github.com/dariopb/perch/internal/copilotacp"
 	"github.com/microsoft/agent-host-protocol/clients/go/ahp"
 	"github.com/microsoft/agent-host-protocol/clients/go/ahptypes"
 )
 
 func TestCopilotInvokesAHPClientToolThroughMCP(t *testing.T) {
-	helper := filepath.Join(t.TempDir(), "zot-ahp")
-	if out, err := exec.Command("go", "build", "-o", helper, "../../cmd/zot-ahp").CombinedOutput(); err != nil {
+	helper := filepath.Join(t.TempDir(), "perch")
+	if out, err := exec.Command("go", "build", "-o", helper, "../../cmd/perch").CombinedOutput(); err != nil {
 		t.Fatalf("build helper: %v %s", err, out)
 	}
 	cwd := t.TempDir()

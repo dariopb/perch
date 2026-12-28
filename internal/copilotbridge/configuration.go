@@ -5,9 +5,9 @@ import (
 	"errors"
 	"time"
 
-	"github.com/dariopb/zot-ahp/internal/ahphost"
-	"github.com/dariopb/zot-ahp/internal/bridge"
-	"github.com/dariopb/zot-ahp/internal/copilotacp"
+	"github.com/dariopb/perch/internal/ahphost"
+	"github.com/dariopb/perch/internal/bridge"
+	"github.com/dariopb/perch/internal/copilotacp"
 )
 
 func configError(code, message string) error {

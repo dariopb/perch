@@ -9,7 +9,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/dariopb/zot-ahp/internal/zotrpc"
+	"github.com/dariopb/perch/internal/zotrpc"
 )
 
 func TestInferenceConfigurationAtomicMergeConflictAndBusy(t *testing.T) {

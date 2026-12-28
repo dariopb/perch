@@ -8,15 +8,16 @@ import (
 	"context"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
-	"github.com/dariopb/zot-ahp/internal/ahphost"
-	"github.com/dariopb/zot-ahp/internal/bridge"
-	"github.com/dariopb/zot-ahp/internal/fakeopenai"
-	"github.com/dariopb/zot-ahp/internal/zotrpc"
+	"github.com/dariopb/perch/internal/ahphost"
+	"github.com/dariopb/perch/internal/bridge"
+	"github.com/dariopb/perch/internal/fakeopenai"
+	"github.com/dariopb/perch/internal/zotrpc"
 	"github.com/microsoft/agent-host-protocol/clients/go/ahptypes"
 )
 
@@ -24,6 +25,10 @@ func TestRealZot(t *testing.T) {
 	bin := os.Getenv("ZOT_BIN")
 	if bin == "" {
 		t.Skip("set ZOT_BIN to run against a real zot binary")
+	}
+	helper := filepath.Join(t.TempDir(), "perch")
+	if out, err := exec.CommandContext(t.Context(), "go", "build", "-o", helper, "../../cmd/perch").CombinedOutput(); err != nil {
+		t.Fatalf("build perch client tools helper: %v\n%s", err, out)
 	}
 	llm := &fakeopenai.Server{}
 	srv := httptest.NewServer(llm)
@@ -52,7 +57,9 @@ func TestRealZot(t *testing.T) {
 	}
 
 	logf := testLog(t)
-	h := ahphost.New(ahphost.Options{ServerName: "zot-ahp", Resources: &ahphost.LocalFiles{}, Logf: logf}, []ahptypes.AgentInfo{info})
+	h := ahphost.New(ahphost.Options{
+		ServerName: "perch", Resources: &ahphost.LocalFiles{}, Logf: logf, ClientToolsExecutable: helper,
+	}, []ahptypes.AgentInfo{info})
 	b := bridge.New(h, bridge.Options{LegacyRPC: true, Zot: zopts, RPCToken: "rpc-secret", DefaultCWD: work, DefaultModel: st.Model, Logf: logf})
 	ws := &ahphost.WebSocketServer{Host: h, Token: token}
 	ln, err := ws.Listen("127.0.0.1:0")
@@ -70,6 +77,24 @@ func TestRealZot(t *testing.T) {
 	end := waitAction(t, sub, turnEnded, mirror)
 	if !isType[*ahptypes.ChatTurnCompleteAction](end) {
 		t.Fatalf("turn 1 ended with %s", canonical(t, end.Action))
+	}
+	reqs := llm.Requests()
+	if len(reqs) == 0 {
+		t.Fatal("zot did not make a model request")
+	}
+	tools, _ := reqs[0]["tools"].([]any)
+	advertised := make(map[string]bool)
+	for _, entry := range tools {
+		tool, _ := entry.(map[string]any)
+		function, _ := tool["function"].(map[string]any)
+		if name, ok := function["name"].(string); ok {
+			advertised[name] = true
+		}
+	}
+	for _, name := range []string{"ahp_list_client_tools", "ahp_call_client_tool"} {
+		if !advertised[name] {
+			t.Errorf("zot did not advertise %s: the ahp-client-tools extension did not load", name)
+		}
 	}
 	var sawTool bool
 	var answer strings.Builder
@@ -98,7 +123,7 @@ func TestRealZot(t *testing.T) {
 	if !isType[*ahptypes.ChatTurnCompleteAction](end) {
 		t.Fatalf("turn 2 ended with %s", canonical(t, end.Action))
 	}
-	reqs := llm.Requests()
+	reqs = llm.Requests()
 	lastReq := reqs[len(reqs)-1]
 	if n := len(lastReq["messages"].([]any)); n < 5 {
 		t.Fatalf("follow-up sent only %d messages; history lost", n)

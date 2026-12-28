@@ -1,11 +1,13 @@
-# zot-ahp
+# Perch
+
+**perch: Come and go. Your agents stay.**
 
 An [Agent Host Protocol](https://github.com/microsoft/agent-host-protocol) (AHP) host for the
 [zot](https://github.com/patriceckhart/zot) coding agent and, optionally, **Copilot CLI via ACP**, written in Go.
 
-It lets the VS Code **Agents window** (or any other AHP client) create agent sessions, chat,
-watch its tool calls stream in, cancel turns and queue follow-ups, over a plain WebSocket. No
-GitHub tunnels or SSH are needed.
+Use the browser UI or connect the VS Code **Agents window** (or another AHP client) over
+WebSocket. Clients can create sessions, chat, follow streaming tool activity, cancel turns and
+queue follow-ups. No GitHub tunnel or SSH connection is required.
 
 By default, each AHP session owns a private `zot continuous serve` subprocess in its working
 directory. Alternatively, `--endpoint` attaches to an existing continuous host without owning
@@ -13,31 +15,42 @@ its lifetime. Both modes allow an interactive zot TUI to attach to the same conv
 Zot uses its own provider configuration and credentials; the bridge does not expose them through AHP.
 
 > **Status:** early. It is tested end to end with Microsoft's official AHP Go client, against
-> both a scripted fake zot and a real `zot` binary. It has **not yet been tried against a real
-> VS Code window**. The VS Code-specific workarounds come from
-> [Qusic/pi-ahp](https://github.com/Qusic/pi-ahp), which is tested against VS Code.
+> both a scripted fake zot and a real `zot` binary. Both zot and GitHub Copilot CLI have
+> been tested with each of these clients: the VS Code Agents window and
+> [AgentHost Client](https://agenthostclient.com/) on mobile.
+> The VS Code-specific workarounds come from [Qusic/pi-ahp](https://github.com/Qusic/pi-ahp).
 
-## Install
+## Build
 
-Requires Go 1.22+ and a recent `zot` with experimental `continuous serve` support on your `PATH`
-(or pass `--zot`) when zot is enabled. Copilot-only mode requires a CLI with `--acp` support,
-not a zot installation. CLI parsing uses `urfave/cli/v3` v3.14.0. Local continuous connections currently
-use Unix sockets (Linux/macOS); Windows named-pipe attachment is not implemented.
+From the repository root, using Go 1.27.5 or newer:
 
 ```sh
-go build -o zot-ahp ./cmd/zot-ahp
+go build -o bin/ ./cmd/perch ./cmd/perch-client
 ```
 
-## Run
+This produces `bin/perch` (the AHP host with optional web UI) and
+`bin/perch-client` (the standalone web client for AHP hosts).
+Both build from this Go module. The UI assets are embedded; no Node.js,
+frontend build, sibling checkout, or build tags are needed to compile or run.
+
+## Run the AHP host
+
+For zot, install a recent `zot` with `continuous serve` support. For Copilot,
+install and sign in to a Copilot CLI that supports `--acp`. Put the executables
+on your `PATH`, or set `--zot` and `--copilot`. Copilot-only mode does not require
+zot. Local zot continuous connections use Unix sockets; Windows named-pipe
+attachment is not implemented.
 
 ```sh
-zot-ahp                                            # uses zot's configured provider/model
-zot-ahp -- --provider anthropic --model claude-sonnet-4-5
-zot-ahp --cwd ~/code/myproject --debug
-zot-ahp --agents zot,copilot                         # two agents, one AHP listener
-zot-ahp --agents copilot --cwd ~/code/myproject      # no zot subprocess or probe
-zot-ahp --agents copilot --copilot-arg=--reasoning-effort=high
+./bin/perch                                             # zot only, saved loopback address
+./bin/perch --listen 127.0.0.1:8765 --agents zot,copilot  # both agents on one listener
+./bin/perch --agents copilot --cwd ~/code/myproject      # Copilot only
+./bin/perch -- --provider anthropic --model claude-sonnet-4-5
 ```
+
+The host prints a token-bearing `ws://.../ahp-bridge` URL. Paste it into the
+[VS Code Agents window](#connect-from-vs-code) or another AHP client, and keep it private.
+The browser UI is off unless you pass `--web-ui`.
 
 Everything after `--` is passed to bridge-managed `zot continuous serve` processes, including
 the temporary startup probe. Store, socket and other lifecycle flags belong to the bridge;
@@ -50,24 +63,93 @@ probe connects directly and never creates a probe conversation or launches zot. 
 connect to an external endpoint is a startup error. Without `--conversation`, its model catalog
 is advertised without guessing the default model from the first catalog entry.
 
-The first run creates `settings.json` in your user config directory (`~/.config/zot-ahp/` on
-Linux, `~/Library/Application Support/zot-ahp/` on macOS, `%AppData%\zot-ahp\` on Windows).
-It holds a free port and a random connection token, so the URL stays the same between runs.
-`ZOT_AHP_DIR` (an absolute path) overrides the directory.
+The first run creates `settings.json` in your user config directory (`~/.config/perch/` on
+Linux, `~/Library/Application Support/perch/` on macOS, `%AppData%\perch\` on Windows).
+It holds a `listen` address and a random connection token, so the URL stays the same between runs.
+Existing settings with separate `host` and `port` keys still load; new settings use `listen`.
+`PERCH_DIR` (an absolute path) overrides the directory. If no Perch settings
+exist, the host reuses the old `zot-ahp` settings directory so sessions and
+tokens remain available. The previous `ZOT_AHP_DIR` override still works.
 
-On startup the host prints the URL to connect to:
+At startup, Perch prints a color banner on an interactive terminal. Redirected
+output, `NO_COLOR=1`, and `TERM=dumb` use a plain ASCII summary. Explicit
+`--log-format json` writes the readiness summary as a structured event instead.
 
+### Browser UI
+
+The embedded UI uses the same sessions as other AHP clients. Enable it with a
+**separate browser login token**, either `--auth-token` or `--auth-token-file`.
+This example generates a token with OpenSSL; use the printed token to sign in:
+
+```sh
+WEB_TOKEN=$(openssl rand -hex 24)
+printf 'Browser login token: %s\n' "$WEB_TOKEN"
+./bin/perch --listen 127.0.0.1:8765 --agents zot,copilot \
+  --web-ui --auth-token "$WEB_TOKEN" --log-level debug
 ```
-zot-ahp listening on ws://127.0.0.1:34791/ahp-bridge?tkn=8e1e…
+
+Open **http://127.0.0.1:8765/ui/**. For a trusted LAN setup, prefer a private
+token file rather than passing the token in an argument:
+
+```sh
+(umask 077; set -C; openssl rand -hex 24 > ./token.txt)
+./bin/perch --listen 0.0.0.0:8765 --agents zot,copilot \
+  --web-ui --auth-token-file ./token.txt --log-level debug --allow-insecure-listen
 ```
+
+From another machine, open `http://<server-ip>:8765/ui/`. If you bind to a
+specific LAN IP instead (`--listen 192.168.1.166:8765`), also pass
+`--allow-insecure-upstream`. With the wildcard bind, the embedded client
+connects over loopback and does not need that flag. Do not expose the plaintext
+listener to the Internet: credentials and traffic are not encrypted. A
+command-line token can appear in process listings; use a file on shared machines.
+
+| Endpoint | Purpose | Authentication |
+|---|---|---|
+| `/ahp-bridge` | AHP over WebSocket | AHP connection token in `?tkn=` |
+| `/api` | [Bridge management API](#management-http-api) | AHP connection token; prefer Bearer |
+| `/ui/` | Browser UI, opt-in | Browser login token exchanged for a session cookie |
+| `/ui/api/v1/...` | [UI API and event stream](pkg/httpserver/README.md), opt-in | Browser session or browser token as Bearer |
+
+The embedded client connects over WebSocket to the preconfigured local host.
+You cannot add, edit, or remove host entries in embedded mode. Both binaries
+share structured web diagnostics: `--log-level debug` includes HTTP, service,
+and AHP client events; `--log-format text` selects text instead of JSON. The
+bridge's `--debug` wire logging is separate.
+
+### Standalone browser client
+
+Use the standalone binary to connect to one or more existing AHP hosts without
+starting a local zot or Copilot backend:
+
+```sh
+./bin/perch-client serve --listen 127.0.0.1:8080 --log-level debug
+```
+
+Open **http://127.0.0.1:8080/** and add a host. This loopback example does not
+require a browser login token. In the host form, use the WebSocket URL without
+the token query and enter the AHP token separately. Use `--auth-token` or
+`--auth-token-file` to require browser login. The standalone client saves host
+configuration and UI preferences in private `./config.yaml` by default; use
+`--config` to select another file. See the
+[standalone client guide](docs/ahp-client.md) for startup host configuration,
+TLS, logging, and persistence.
+
+### Host flags
 
 | Flag | Default | Description |
 |---|---|---|
-| `--server-name` | `zot-ahp` | Agent host name advertised in AHP `serverInfo` |
+| `--server-name` | `perch` | Agent host name advertised in AHP `serverInfo` |
 | `--agent-name` | `zot` | Zot display name advertised to AHP clients |
-| `--host` | settings (`127.0.0.1`) | Interface to listen on |
-| `--port` | settings | Port to listen on |
+| `--listen` | saved loopback address | Address and port for HTTP/AHP (e.g. `192.168.1.166:8765`) |
 | `--no-token` | off | Disable the connection token for this run |
+| `--web-ui` | off | Serve the browser UI at `/ui/` and its REST API at `/ui/api/v1` |
+| `--auth-token` | unset | Browser login token, supplied at runtime and never saved |
+| `--auth-token-file` | unset | Private file containing the browser login token |
+| `--allow-insecure-listen` | off | Permit the authenticated UI on a non-loopback plaintext listener |
+| `--allow-insecure-upstream` | off | Permit the embedded client to reach a non-loopback plaintext AHP address |
+| `--log-level` | `info` | Web diagnostics: `debug`, `info`, `warn`, or `error` |
+| `--log-format` | `json` | Web diagnostics: `json` or `text` |
 | `--cwd` | current directory | Default working directory for new sessions |
 | `--zot` | `zot` | The zot executable |
 | `--agents` | `zot` | Enabled providers: `zot`, `copilot`, or `zot,copilot` |
@@ -83,7 +165,7 @@ zot-ahp listening on ws://127.0.0.1:34791/ahp-bridge?tkn=8e1e…
 | `--endpoint-token-file` | unset | Private file containing one external-host token |
 | `--endpoint-tls-ca` | unset | CA bundle for TLS 1.3 to an external TCP host |
 
-For example, `zot-ahp --server-name "Lab bridge" --agent-name "Lab zot"` customizes
+For example, `perch --server-name "Lab bridge" --agent-name "Lab zot"` customizes
 both advertised names. These are display names: the stable AHP provider ID remains
 `zot`. VS Code may use its locally configured remote-host label instead of the
 server name. Name overrides apply only to the current run.
@@ -241,7 +323,7 @@ it. This applies to **all tools**, not just subagents: agents editing shared fil
 conflicting shell commands must order dependent work in separate responses. Zot still keeps
 rounds containing `handoff` sequential.
 
-Use `zot-ahp --sequential-tools` to retain zot's sequential default. The bridge merges only
+Use `perch --sequential-tools` to retain zot's sequential default. The bridge merges only
 this policy into the saved configuration, preserving provider/model, reasoning, instructions
 and tool restrictions. Idle saved conversations adopt the chosen policy on restoration.
 Active restored work is left alone; policy application is deferred until settlement and
@@ -250,7 +332,7 @@ External hosts (`--endpoint`) and model probes retain their own scheduling setti
 
 Each AHP session starts its own continuous host with a private **persistent store** under
 `<settings-directory>/sessions/stores/<storage-id>/` and a temporary runtime socket. On Linux,
-that defaults to `~/.config/zot-ahp/sessions/`; `ZOT_AHP_DIR` overrides the settings directory
+that defaults to `~/.config/perch/sessions/`; `PERCH_DIR` overrides the settings directory
 and therefore the session directory too. The private `sessions.json` registry maps stable AHP
 session IDs to their working directories, titles, creation timestamps and zot conversations.
 A directory lock prevents two managed bridges from using the same session directory.
@@ -264,10 +346,10 @@ that session's exact conversation ID and working directory. The complete command
 its own line, without the log prefix, so you can run it from any directory:
 
 ```sh
-zot --continuous '/tmp/zot-ahp-host-.../host.sock' --continuous-conversation '<conversation-id>' --cwd '/path/to/project'
+zot --continuous '/tmp/perch-host-.../host.sock' --continuous-conversation '<conversation-id>' --cwd '/path/to/project'
 ```
 
-Run this command on the machine running `zot-ahp`: the Unix socket is local, not the AHP
+Run this command on the machine running `perch`: the Unix socket is local, not the AHP
 WebSocket URL. The temporary startup model-probe socket is closed and is not an attachment endpoint.
 
 The TUI and AHP see the same conversation, including prompts submitted by the other view.
@@ -431,13 +513,13 @@ Start zot separately, then point the bridge at its socket:
 
 ```sh
 zot continuous serve --store /path/to/store --cwd /path/to/project
-zot-ahp --endpoint /path/to/store/host.sock --cwd /path/to/project --workspace main
+perch --endpoint /path/to/store/host.sock --cwd /path/to/project --workspace main
 ```
 
 Or attach to an existing conversation instead of opening a workspace root:
 
 ```sh
-zot-ahp --endpoint /path/to/store/host.sock --cwd /path/to/project --conversation '<id>'
+perch --endpoint /path/to/store/host.sock --cwd /path/to/project --conversation '<id>'
 ```
 
 The bridge creates and lists an initial AHP session in this mode too, and prints its matching
@@ -484,7 +566,7 @@ Third-party AHP hosts document this shape:
 
 The listener is bring-your-own-network. Options:
 
-- **Tailscale/WireGuard:** run `zot-ahp --host <tailnet-ip>` and connect to that address.
+- **Tailscale/WireGuard:** run `perch --listen <tailnet-ip>:8765` and connect to that address.
 - **TLS:** put a reverse proxy (Caddy, nginx) in front and connect with `wss://…/ahp-bridge?tkn=…`.
 - **SSH port forward:** works too, if you are fine with SSH.
 
@@ -820,8 +902,7 @@ Snapshot limits and exclusions:
   changeset error and preserve the last completed file list rather than showing false deletions;
   chatting still works. If the initial baseline scan fails, tracking is unavailable for that session.
 
-Rebuild and restart the host to use this feature, then create a new session. Actual changeset
-rendering still needs verification against a real VS Code Agents window.
+Rebuild and restart the host to use this feature, then create a new session.
 
 ### VS Code compatibility
 
@@ -866,7 +947,7 @@ including tool calls, against your files, with no key and no network:
 ```sh
 go build -o bin/ ./cmd/...
 bin/fakeopenai &                         # listens on 127.0.0.1:8899
-OPENAI_API_KEY=x bin/zot-ahp -- --provider openai --model gpt-4o-mini --base-url http://127.0.0.1:8899
+OPENAI_API_KEY=x bin/perch -- --provider openai --model gpt-4o-mini --base-url http://127.0.0.1:8899
 ```
 
 Then connect VS Code as above and send:
@@ -887,9 +968,10 @@ off request logging. `OPENAI_API_KEY` just needs to be set; the fake never check
 ## Development
 
 ```sh
-go test ./...                              # end-to-end tests, using a scripted fake zot
-ZOT_BIN=$(which zot) go test ./...         # also runs a real zot against fakeopenai
-go test -race -count=5 ./...
+go test ./...                            # Go unit and integration tests with fake agents
+ZOT_BIN=$(command -v zot) go test ./...  # also runs real zot against fakeopenai
+go test -race ./...
+node --test pkg/webui/tests/*.mjs         # browser JavaScript tests (Node.js required)
 ```
 
 The tests drive the host with Microsoft's official AHP Go client
@@ -916,14 +998,23 @@ with the official reducers and check that it matches a fresh host snapshot. They
 Layout:
 
 ```
-cmd/zot-ahp/          CLI: settings, zot probe, listener
+cmd/perch/          CLI: settings, zot probe, listener
+cmd/perch-client/ standalone HTTP/UI CLI for AHP hosts
 cmd/fakeopenai/       scripted OpenAI endpoint for keyless testing
 internal/ahphost/     agent-agnostic AHP server core (state, sequencing, replay, routing, WebSocket, files)
 internal/bridge/      zot integration: sessions, turn lifecycle, event → action mapping, file snapshots
+internal/copilotbridge/ Copilot ACP integration
+internal/webhead/     optional /ui mount and WebSocket connection to the local AHP host
 internal/zotcontinuous/ continuous host client, managed lifecycle and commit → event projection
 internal/zotrpc/      legacy `zot rpc` client and shared event types (RPC compatibility tests)
 internal/fakeopenai/  the fake chat-completions handler (shared by the command and the tests)
-internal/testdata/    fakezot, a scripted stand-in for RPC and continuous hosts
+internal/testdata/    fake zot and Copilot agents for tests
+pkg/                  reusable AHP client, application service, HTTP adapter and embedded UI
 ```
 
-The repository and Go module path is `github.com/dariopb/zot-ahp`.
+The repository and Go module path is `github.com/dariopb/perch`.
+
+## License
+
+Perch is licensed under the [MIT License](LICENSE). Third-party web assets
+retain their [Apache 2.0 license](pkg/webui/LICENSE) and [notices](pkg/webui/NOTICE).

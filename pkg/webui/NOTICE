@@ -1,0 +1,10 @@
+The color palette and sidebar/header/chat/tool-card layout in static/css/app.css
+are adapted from agent-host-protocol-ui, src/styles/index.css, distributed under
+the Apache License, Version 2.0. The upstream source inspected was:
+/home/dario/projects/code/ttt/agent-host-protocol-ui
+
+No upstream NOTICE file or copyright header was present in that stylesheet.
+The complete upstream Apache-2.0 license is retained in LICENSE.
+Modifications: framework-free native controls, responsive stacked mobile layout,
+accessibility styles, and Go-hosted web UI integration. JavaScript orchestration
+was rewritten; it does not connect directly to AHP or use a browser token vault.

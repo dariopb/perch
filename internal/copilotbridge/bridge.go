@@ -12,9 +12,9 @@ import (
 	"sync"
 	"time"
 
-	"github.com/dariopb/zot-ahp/internal/ahphost"
-	"github.com/dariopb/zot-ahp/internal/bridge"
-	"github.com/dariopb/zot-ahp/internal/copilotacp"
+	"github.com/dariopb/perch/internal/ahphost"
+	"github.com/dariopb/perch/internal/bridge"
+	"github.com/dariopb/perch/internal/copilotacp"
 	"github.com/microsoft/agent-host-protocol/clients/go/ahp"
 	"github.com/microsoft/agent-host-protocol/clients/go/ahptypes"
 )
@@ -215,7 +215,7 @@ func (b *Bridge) run(s *session) {
 			} `json:"promptCapabilities"`
 		} `json:"agentCapabilities"`
 	}
-	err = client.Call(startup, "initialize", map[string]any{"protocolVersion": 1, "clientInfo": map[string]string{"name": "zot-ahp", "version": "0.1.0"}, "clientCapabilities": map[string]any{"_meta": map[string]any{"github.com/copilot": map[string]any{"interactive": true, "events": []string{"assistant.usage", "session.usage_info"}}}}}, &init)
+	err = client.Call(startup, "initialize", map[string]any{"protocolVersion": 1, "clientInfo": map[string]string{"name": "perch", "version": "0.1.0"}, "clientCapabilities": map[string]any{"_meta": map[string]any{"github.com/copilot": map[string]any{"interactive": true, "events": []string{"assistant.usage", "session.usage_info"}}}}}, &init)
 	if err != nil || init.ProtocolVersion != 1 {
 		b.failStartup(s)
 		return

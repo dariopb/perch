@@ -1,6 +1,6 @@
 package zotcontinuous
 
-import "github.com/dariopb/zot-ahp/internal/zotrpc"
+import "github.com/dariopb/perch/internal/zotrpc"
 
 // Monitoring gaps are not failed model attempts. Flag incomplete accounting
 // separately, and clear the replaceable marker when observation is restored.

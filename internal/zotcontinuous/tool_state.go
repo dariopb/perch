@@ -5,7 +5,7 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/dariopb/zot-ahp/internal/zotrpc"
+	"github.com/dariopb/perch/internal/zotrpc"
 )
 
 func taskLabel(t Task) string {

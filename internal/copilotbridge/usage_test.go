@@ -5,9 +5,9 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/dariopb/zot-ahp/internal/agentusage"
-	"github.com/dariopb/zot-ahp/internal/ahphost"
-	"github.com/dariopb/zot-ahp/internal/copilotacp"
+	"github.com/dariopb/perch/internal/agentusage"
+	"github.com/dariopb/perch/internal/ahphost"
+	"github.com/dariopb/perch/internal/copilotacp"
 )
 
 func TestCopilotUsageSubscriptionTotalsAndContext(t *testing.T) {

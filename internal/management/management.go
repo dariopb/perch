@@ -8,7 +8,7 @@ import (
 	"net/http"
 	"strings"
 
-	"github.com/dariopb/zot-ahp/internal/bridge"
+	"github.com/dariopb/perch/internal/bridge"
 	"github.com/labstack/echo/v4"
 )
 

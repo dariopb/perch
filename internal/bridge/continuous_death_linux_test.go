@@ -12,8 +12,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/dariopb/zot-ahp/internal/zotcontinuous"
-	"github.com/dariopb/zot-ahp/internal/zotrpc"
+	"github.com/dariopb/perch/internal/zotcontinuous"
+	"github.com/dariopb/perch/internal/zotrpc"
 )
 
 func TestManagedParentDeathHelper(t *testing.T) {

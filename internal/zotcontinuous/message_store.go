@@ -12,7 +12,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/dariopb/zot-ahp/internal/zotrpc"
+	"github.com/dariopb/perch/internal/zotrpc"
 )
 
 var errMessageMetadata = errors.New("could not preserve or recover AHP message metadata")

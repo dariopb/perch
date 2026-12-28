@@ -1,6 +1,6 @@
 package bridge_test
 
-// End-to-end tests: the official AHP Go client talks to a real zot-ahp host
+// End-to-end tests: the official AHP Go client talks to a real perch host
 // over WebSocket, and the host drives fakezot, which speaks zot's RPC wire
 // format. Client-side state is rebuilt with the official reducers and must
 // converge with the host's snapshot.
@@ -18,9 +18,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/dariopb/zot-ahp/internal/ahphost"
-	"github.com/dariopb/zot-ahp/internal/bridge"
-	"github.com/dariopb/zot-ahp/internal/zotrpc"
+	"github.com/dariopb/perch/internal/ahphost"
+	"github.com/dariopb/perch/internal/bridge"
+	"github.com/dariopb/perch/internal/zotrpc"
 	"github.com/microsoft/agent-host-protocol/clients/go/ahp"
 	"github.com/microsoft/agent-host-protocol/clients/go/ahptypes"
 	"github.com/microsoft/agent-host-protocol/clients/go/ahpws"
@@ -90,7 +90,7 @@ func startHostWithLog(t *testing.T, logf func(string, ...any)) *env {
 	if err != nil {
 		t.Fatalf("probe: %v", err)
 	}
-	h := ahphost.New(ahphost.Options{ServerName: "zot-ahp", ServerVersion: "test",
+	h := ahphost.New(ahphost.Options{ServerName: "perch", ServerVersion: "test",
 		DefaultDirectory: ahphost.PathToFileURI(work), Resources: &ahphost.LocalFiles{},
 		Logf: logf}, []ahptypes.AgentInfo{bridge.AgentInfo(st, models)})
 	b := bridge.New(h, bridge.Options{LegacyRPC: true, Zot: zopts, RPCToken: "rpc-secret", DefaultCWD: work,
