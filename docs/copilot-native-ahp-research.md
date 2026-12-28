@@ -3,6 +3,12 @@
 Research date: 2026-11-29. Follow-up to [ACP research](copilot-acp-research.md).
 This is research only; no bridge implementation or dependency changes.
 
+Follow-up [CLI-only local connection requirements](copilot-cli-local-ahp-requirements.md) verifies that ordinary CLI hosting fails before opening a listener without host authentication credentials, including with a local model and its listener token disabled. It also details the direct encrypted AHP authentication flow and distinguishes backend credential reuse from a new frontend login.
+
+**Current CLI-only result:** [native AHP validation](copilot-native-ahp-validation.md) gives the implementation go-ahead without SDK/runtime control. Existing-token authentication, default-workspace creation, bidirectional TUI sharing, restart/history and Go-client interoperability were verified. The SDK anonymous-host discussion below is earlier research, not the selected route.
+
+The subsequent implementation uses **ACP over stdio**, as requested, because arbitrary client-supplied directories were not established for native hosting. See the [README](../README.md#copilot-cli-via-acp); native AHP remains future work.
+
 ## Bottom line
 
 **The bridge can remain the public head while Copilot runs a private native AHP host.**

@@ -1,9 +1,9 @@
 # zot-ahp
 
 An [Agent Host Protocol](https://github.com/microsoft/agent-host-protocol) (AHP) host for the
-[zot](https://github.com/patriceckhart/zot) coding agent, written in Go.
+[zot](https://github.com/patriceckhart/zot) coding agent and, optionally, **Copilot CLI via ACP**, written in Go.
 
-It lets the VS Code **Agents window** (or any other AHP client) create zot sessions, chat with zot,
+It lets the VS Code **Agents window** (or any other AHP client) create agent sessions, chat,
 watch its tool calls stream in, cancel turns and queue follow-ups, over a plain WebSocket. No
 GitHub tunnels or SSH are needed.
 
@@ -20,7 +20,8 @@ Zot uses its own provider configuration and credentials; the bridge does not exp
 ## Install
 
 Requires Go 1.22+ and a recent `zot` with experimental `continuous serve` support on your `PATH`
-(or pass `--zot`). CLI parsing uses `urfave/cli/v3` v3.14.0. Local continuous connections currently
+(or pass `--zot`) when zot is enabled. Copilot-only mode requires a CLI with `--acp` support,
+not a zot installation. CLI parsing uses `urfave/cli/v3` v3.14.0. Local continuous connections currently
 use Unix sockets (Linux/macOS); Windows named-pipe attachment is not implemented.
 
 ```sh
@@ -33,6 +34,9 @@ go build -o zot-ahp ./cmd/zot-ahp
 zot-ahp                                            # uses zot's configured provider/model
 zot-ahp -- --provider anthropic --model claude-sonnet-4-5
 zot-ahp --cwd ~/code/myproject --debug
+zot-ahp --agents zot,copilot                         # two agents, one AHP listener
+zot-ahp --agents copilot --cwd ~/code/myproject      # no zot subprocess or probe
+zot-ahp --agents copilot --copilot-arg=--reasoning-effort=high
 ```
 
 Everything after `--` is passed to bridge-managed `zot continuous serve` processes, including
@@ -60,12 +64,16 @@ zot-ahp listening on ws://127.0.0.1:34791/ahp-bridge?tkn=8e1e…
 | Flag | Default | Description |
 |---|---|---|
 | `--server-name` | `zot-ahp` | Agent host name advertised in AHP `serverInfo` |
-| `--agent-name` | `zot` | Agent display name advertised to AHP clients |
+| `--agent-name` | `zot` | Zot display name advertised to AHP clients |
 | `--host` | settings (`127.0.0.1`) | Interface to listen on |
 | `--port` | settings | Port to listen on |
 | `--no-token` | off | Disable the connection token for this run |
 | `--cwd` | current directory | Default working directory for new sessions |
 | `--zot` | `zot` | The zot executable |
+| `--agents` | `zot` | Enabled providers: `zot`, `copilot`, or `zot,copilot` |
+| `--default-agent` | zot if enabled, otherwise first agent | Provider used when `createSession` omits `provider` |
+| `--copilot` | `copilot` | Copilot CLI executable for managed ACP subprocesses |
+| `--copilot-arg` | unset | One literal Copilot argument; repeat for multiple arguments; commas are preserved |
 | `--debug` | off | Log AHP requests and actions, including incoming action payloads |
 | `--sequential-tools` | off | Opt managed sessions out of parallel tool rounds; not valid with `--endpoint` |
 | `--version` | | Print the host version and exit |
@@ -85,7 +93,141 @@ turn the token off permanently, set `"token": null` in that file. Keep it on whe
 can be reached from anywhere other than localhost. Debug traces record methods/action types,
 not message bodies or attachment bytes. Protect connection URLs and provider-side logs separately.
 
-### Managed hosts and TUI attachment (default)
+### Copilot CLI via ACP
+
+Enable `--agents copilot` or `--agents zot,copilot`. The root catalogue advertises stable
+providers `zot` and `copilot`; clients choose with `createSession.provider`. Both backends
+share the same WebSocket authentication policy and management HTTP listener. IDs are global
+across agents, so duplicate session URIs are rejected. `--endpoint` still means an external
+**zot** host; an external ACP socket is not implemented.
+
+Each Copilot session owns a `copilot --acp --stdio` subprocess. The bridge passes that
+session's absolute working directory to ACP `session/new` and sets the subprocess cwd to
+match. Sessions can therefore use different projects without exposing another listener.
+Copilot uses its own login, provider configuration and inherited environment; the bridge
+never reads its credential store, requires a separate controller GitHub login, or exposes
+provider credentials in AHP. No Copilot SDK/runtime control, native AHP hosting, tunnels or
+TUI scraping is used.
+
+Use `--copilot-arg=--model=<id>`, `--copilot-arg=--reasoning-effort=high`, or other ordinary CLI agent
+settings. Each repeated flag is one argv entry, with no shell splitting. Everything after
+`--` remains **zot-only**. Transport/lifecycle flags such as `--acp`, `--stdio`, `--port`,
+`--prompt`, `--resume` and `-C` are bridge-owned and rejected as Copilot arguments.
+
+When Copilot is first enabled, a normal persistent `copilot-initial` session is created in
+`--cwd` to discover its model catalogue. Existing Copilot sessions are restored instead.
+The model list arrives after ACP session creation; an unavailable CLI/credential setup
+marks its session failed without preventing the other agent from working. Models can be
+selected per turn through `message.model.id`. Advertised reasoning levels, labels and the
+running value are exposed in session `_meta["copilot.reasoning"]` as
+`{ "value": "...", "schema": { "type": "string", "title": "Reasoning", "enum": [...], "enumLabels": [...] } }`.
+These choices are session/model-specific and refresh on ACP configuration updates;
+models without reasoning controls omit the field rather than reporting reasoning as off.
+Management snapshots also expose the running `reasoning` and the current model's
+`configSchema.properties.reasoning`.
+
+An idle Copilot session accepts `PATCH /api/sessions/:id/config` with
+`{"reasoning":"<advertised-value>"}`. This calls ACP `session/set_config_option`
+without a prompt, waits for confirmed state and preserves the CLI's managed-policy
+checks. Active turns, pending queues and overlapping changes return **409**.
+Model/provider or combined model-and-reasoning management changes still return **501**:
+ACP does not provide an atomic update for them. Tool-filtering defaults remain CLI settings.
+
+Session-wide permission policy is exposed separately in
+`_meta["copilot.permissions"]` using the same `{value,schema}` shape. Only ACP's
+advertised `allow_all` choices are forwarded: typically `off` (Manual),
+`auto` (Assisted), and `on` (Allow All / YOLO). An idle session accepts a separate
+`PATCH /api/sessions/:id/config` with `{"permissions":"<advertised-value>"}`;
+combined permission/inference changes are rejected. The response includes the
+confirmed `permissions` value. No prompt or slash command is sent, and CLI policy
+restrictions remain authoritative. Assisted is agent review, not a security
+boundary; Allow All skips individual tool/path/URL approval prompts. This setting
+is never enabled automatically. Zot currently advertises no mutable equivalent
+and rejects permission-policy changes rather than silently ignoring them.
+
+Text/reasoning stream into AHP response parts. Tool progress/results and textual file-diff
+previews are displayed, and ACP permission options are exposed as AHP confirmations. The
+bridge publishes session/catalog metadata only when it changes, so text-only chunks
+do not force per-chunk catalog refreshes or interrupt downstream streaming batches. The
+bridge returns the user's selected option ID; it does not add `--yolo` to bypass approvals.
+Any subscribed AHP client may resolve an approval once. Cancellation drains the outstanding
+prompt before starting a queued follow-up; an agent that fails to settle cancellation is
+stopped after ten seconds. Foreground/background completion follows the ACP prompt response.
+
+Supported input includes text, simple attachments with `modelRepresentation`, embedded
+UTF-8 documents/images (images require advertised ACP support), and regular local files
+within the session workspace. Attachments are bounded; unsupported selections, remote
+resource references and binary documents are rejected rather than silently discarded.
+Separate subagent chats, paginated history, changeset operations and historical usage accounting are
+not currently exposed for Copilot. Slash-command prompts are passed to the CLI, but there
+is no bridge command-completion menu yet.
+
+Copilot's `assistant.usage` and `session.usage_info` ACP runtime events are subscribed
+without enabling a separate SDK controller. `chat/usage` carries the latest root model
+request's input/output/cache counts, while `_meta.turnTokenTotals` sums reported calls
+within the current user turn, including reported subagent calls. Copilot input counts
+already include cached tokens; they are not added again. Replayed accounting/event
+identities are deduplicated within the turn. Session `_meta.contextUsage` exposes
+the normalized root context report with `measurement: "currentContext"`, so clients use the
+effective selected context tier rather than a guessed model maximum. Model/tier changes
+invalidate the old context measurement until Copilot reports a new one. These transient
+events do not reconstruct consumption for restored historical turns. The previous
+`_meta["copilot.context"]` remains a compatibility alias.
+
+Copilot restoration publishes completed history with the standard
+`chat/turnsLoaded` action. Direct clients that subscribe while ACP `session/load`
+is still running receive the historical turns when loading finishes; they do not
+need to resubscribe or interpret a windowed-only snapshot notification. Historical
+messages are not replayed as live turn/tool activity.
+
+History replay preserves ACP user-message image and embedded-resource blocks as
+AHP message attachments, including attachment-only messages and mixed text/image
+chunks. Local resource links remain references; they are not read from arbitrary
+paths during replay. Invalid or unsupported blocks produce an explicit unavailable
+attachment and a sanitized diagnostic instead of disappearing. Recovery depends
+on what ACP replays: the bridge does not scrape Copilot's private journal or recover
+deleted temporary upload files, and cannot restore bytes omitted by the backend.
+
+Other ACP controls not yet forwarded include context-size selection (`contextTier`),
+agent/plan/autopilot modes, structured
+`elicitation/create` questions, plan/available-command updates, optional MCP-server
+configuration, and Copilot-specific foreground/background activity notifications.
+The installed CLI advertises these controls conditionally; this is not a promise that
+every model/version supports them. Both per-tool approval choices and advertised
+session-wide permission policy are supported.
+
+The private identity registry is `<settings-directory>/sessions/copilot/sessions.json`.
+Conversation history remains in Copilot's normal CLI profile. Restart uses ACP `session/load`
+and replaces the AHP chat with recovered history; unrelated personal CLI sessions are never
+imported automatically. Changing the CLI profile/credentials may make saved IDs unavailable,
+which is reported as a failed session rather than silently creating a new conversation.
+Stopping/deleting an AHP session stops its owned process and removes its bridge registry
+entry, **but preserves Copilot's saved CLI history**. Shutdown preserves registry entries.
+Live work is interrupted; drafts/queued follow-ups are not restored.
+
+**There is no live native Copilot TUI attachment in this ACP mode.** Management snapshots
+identify `agent: "copilot"` and its CLI conversation ID but omit `attachCommand`/endpoint.
+Reasoning is omitted only when ACP does not advertise its running state.
+Do not force `copilot --session-id` against an open ACP session: it resumes disk history and
+can create conflicting live state. Multiple AHP clients can still share through the bridge.
+Native AHP support remains a possible future backend, not part of this implementation.
+
+### Client-provided tools (Zot and Copilot)
+
+AHP clients can register session-scoped tools with
+`session/activeClientSet.activeClient.tools` (or `createSession.activeClient`).
+Copilot discovers and calls them through a private MCP adapter; bridge-managed
+Zot hosts receive `ahp_list_client_tools` and `ahp_call_client_tool` through an
+explicit extension. The owning AHP client executes requests from
+`session/inputNeededSet` (`toolClientExecution`) and returns
+`chat/toolCallComplete`; the host validates ownership and routes the result back
+to the waiting agent. Calls are cancelled on disconnect, withdrawal, turn end,
+or timeout. External Zot hosts cannot be injected with the adapter.
+
+See [client tool registration and execution](docs/client-tools.md) for wire
+examples, lifecycle details, and limitations.
+
+### Managed zot hosts and TUI attachment (default)
 
 At startup, the bridge creates an initial session in `--cwd` (the current directory by default),
 so you get a TUI attachment command **without connecting VS Code or creating a chat first**.
@@ -487,6 +629,13 @@ Ending observation cancels watches only, never host work.
 
 ### Tokens, context and cost
 
+All adapters follow the [agent usage reporting contract](docs/agent-usage.md).
+Context is published at **session `_meta.contextUsage`** through
+`session/metaChanged`, including idle updates; clients need no backend-specific
+lookup. Zot labels its root prompt measurement `lastModelRequest`, while Copilot's
+explicit context report is `currentContext`. Limits are optional when unknown.
+These are documented bridge extensions, not new standard AHP fields.
+
 The bridge distinguishes **context occupancy** from **consumption**:
 
 - Native `chat/usage` input/output/cache fields describe the **latest root model request**.
@@ -500,7 +649,9 @@ The bridge distinguishes **context occupancy** from **consumption**:
 - `_meta.zot` includes aggregate token counts, cache writes, separately known reasoning
   tokens, `knownCostUSD`, `unknownAttempts`, `tokensComplete` and `costComplete`.
   `costUSD` is emitted only for complete accounting. `context` identifies the last root
-  request's prompt tokens and, when advertised, its model window and percentage.
+  request's prompt tokens and, when advertised, its model window and percentage;
+  that nested context object is retained as a compatibility alias, not the
+  canonical location for new clients.
 - Ledger row IDs deduplicate replay; child subtotals replace earlier contributions.
   A final child snapshot prevents parent/child watch ordering from losing final usage.
 - The management API's `usage` and session `_meta.zot.usage` expose persistent cumulative

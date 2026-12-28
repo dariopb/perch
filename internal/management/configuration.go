@@ -30,7 +30,7 @@ func configurationHandler(backend Backend) echo.HandlerFunc {
 			if errors.As(err, &large) {
 				return echo.NewHTTPError(http.StatusRequestEntityTooLarge)
 			}
-			return c.JSON(http.StatusBadRequest, map[string]string{"code": "invalid_config", "message": "Expected one JSON object with model, provider and/or reasoning string fields; no nulls, duplicates or unknown fields"})
+			return c.JSON(http.StatusBadRequest, map[string]string{"code": "invalid_config", "message": "Expected model/provider/reasoning string fields or a separate permissions string; no nulls, duplicates or unknown fields"})
 		}
 		if err := patch.Validate(); err != nil {
 			return c.JSON(http.StatusBadRequest, map[string]string{"code": "invalid_config", "message": err.Error()})
@@ -107,6 +107,8 @@ func decodeConfiguration(r io.Reader) (bridge.SessionConfig, error) {
 			p.Provider = value
 		case "reasoning":
 			p.Reasoning = value
+		case "permissions":
+			p.Permissions = value
 		default:
 			return p, errors.New("unknown field")
 		}

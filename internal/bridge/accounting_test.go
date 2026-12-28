@@ -5,6 +5,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/dariopb/zot-ahp/internal/agentusage"
 	"github.com/dariopb/zot-ahp/internal/ahphost"
 	"github.com/dariopb/zot-ahp/internal/zotrpc"
 	"github.com/microsoft/agent-host-protocol/clients/go/ahptypes"
@@ -60,4 +61,60 @@ func TestContextWindowUsesSelectedModelAndProviderNotDraftOrNameCollision(t *tes
 	if s.mapper.contextWindow != 0 {
 		t.Fatal("unknown model retained previous context window")
 	}
+}
+
+func TestNormalizedContextIsPublishedAtSessionScope(t *testing.T) {
+	h := ahphost.New(ahphost.Options{}, nil)
+	b := New(h, Options{})
+	s := &session{uri: ahphost.SessionURI("context"), chat: ahphost.ChatURI("context"), model: "model", provider: "provider",
+		models: []zotrpc.Model{{ID: "model", Provider: "provider", ContextWindow: 1000}}}
+	h.Do(func() {
+		h.CreateSessionLocked(s.uri, &ahptypes.SessionState{Meta: map[string]json.RawMessage{"other": json.RawMessage(`true`)}})
+		h.CreateChatLocked(s.chat, &ahptypes.ChatState{})
+		b.sessions[s.uri] = s
+		b.remoteTurnLocked(s, "test")
+		check := func(used, limit int64) {
+			t.Helper()
+			meta := h.SessionLocked(s.uri).Meta
+			var normalized agentusage.ContextUsage
+			if err := json.Unmarshal(meta[agentusage.ContextKey], &normalized); err != nil ||
+				normalized.UsedTokens != used || normalized.MaxTokens != limit ||
+				normalized.Scope != agentusage.RootConversation || normalized.Measurement != agentusage.LastModelRequest ||
+				normalized.Model != "model" {
+				t.Fatalf("normalized AHP context: %s (%v)", meta[agentusage.ContextKey], err)
+			}
+			if string(meta["other"]) != "true" || len(meta["zot"]) == 0 {
+				t.Fatal("unrelated or legacy metadata removed")
+			}
+		}
+		b.onEventLocked(s, zotrpc.Event{Type: "usage", UsageID: "empty-root"})
+		check(0, 1000)
+		b.onEventLocked(s, zotrpc.Event{Type: "usage", UsageID: "root", Input: 100, CacheRead: 50, CacheWrite: 10, Output: 20})
+		check(160, 1000)
+		b.onEventLocked(s, zotrpc.Event{Type: "usage", UsageID: "child", UsageSnapshot: true, Input: 700, Output: 40})
+		b.onEventLocked(s, zotrpc.Event{Type: "usage", UsageID: "compaction", Auxiliary: true, Input: 200, Output: 10})
+		check(160, 1000)
+		b.onEventLocked(s, zotrpc.Event{Type: "done"})
+		check(160, 1000)
+		b.onEventLocked(s, zotrpc.Event{Type: "state_changed", State: &zotrpc.State{Provider: "provider", Model: "other"}})
+		if len(h.SessionLocked(s.uri).Meta[agentusage.ContextKey]) != 0 {
+			t.Fatal("old model context survived model change")
+		}
+		b.remoteTurnLocked(s, "unknown limit")
+		b.onEventLocked(s, zotrpc.Event{Type: "usage", UsageID: "new", Input: 25, Output: 1})
+		raw := h.SessionLocked(s.uri).Meta[agentusage.ContextKey]
+		var fields map[string]json.RawMessage
+		if err := json.Unmarshal(raw, &fields); err != nil || len(fields["usedTokens"]) == 0 || fields["maxTokens"] != nil {
+			t.Fatalf("unknown limit fabricated: %s (%v)", raw, err)
+		}
+		b.onEventLocked(s, zotrpc.Event{Type: "usage", UsageID: "unknown", UsageStatus: "unknown"})
+		if len(h.SessionLocked(s.uri).Meta[agentusage.ContextKey]) != 0 {
+			t.Fatal("unknown usage retained previous context")
+		}
+		b.onEventLocked(s, zotrpc.Event{Type: "usage", UsageID: "fresh", Input: 30, Output: 1})
+		b.onEventLocked(s, zotrpc.Event{Type: "history_reset"})
+		if len(h.SessionLocked(s.uri).Meta[agentusage.ContextKey]) != 0 {
+			t.Fatal("context survived history reset")
+		}
+	})
 }

@@ -11,7 +11,25 @@ import (
 	"github.com/microsoft/agent-host-protocol/clients/go/ahptypes"
 )
 
-type SessionConfig = zotrpc.InferenceConfig
+type SessionConfig struct {
+	Provider    *string `json:"provider,omitempty"`
+	Model       *string `json:"model,omitempty"`
+	Reasoning   *string `json:"reasoning,omitempty"`
+	Permissions *string `json:"permissions,omitempty"`
+}
+
+func (p SessionConfig) Validate() error {
+	if p.Permissions != nil {
+		if p.Provider != nil || p.Model != nil || p.Reasoning != nil {
+			return errors.New("permissions must be changed separately")
+		}
+		if *p.Permissions == "" || len(*p.Permissions) > 512 {
+			return errors.New("invalid permission policy")
+		}
+		return nil
+	}
+	return (zotrpc.InferenceConfig{Provider: p.Provider, Model: p.Model, Reasoning: p.Reasoning}).Validate()
+}
 
 // ConfigurationError contains only public categories, never upstream error text.
 type ConfigurationError struct {
@@ -36,6 +54,9 @@ type configurationResult struct {
 // performs socket IO under the host lock. It commits both fields together and
 // returns a running-state snapshot, not an unsent draft selection.
 func (b *Bridge) ConfigureManagementSession(ctx context.Context, id string, p SessionConfig) (ManagedSession, error) {
+	if p.Permissions != nil {
+		return ManagedSession{}, configurationError("unsupported", "Zot does not advertise mutable session permissions")
+	}
 	if err := p.Validate(); err != nil {
 		return ManagedSession{}, configurationError("invalid_config", err.Error())
 	}
@@ -107,7 +128,7 @@ func (b *Bridge) ConfigureManagementSession(ctx context.Context, id string, p Se
 				out.err = configurationError("conflict", "Session host changed before configuration")
 				return
 			}
-			state, err := c.ConfigureInference(ctx, p)
+			state, err := c.ConfigureInference(ctx, zotrpc.InferenceConfig{Provider: p.Provider, Model: p.Model, Reasoning: p.Reasoning})
 			out.err = publicConfigurationError(err)
 			b.host.Do(func() {
 				if s.disposed || b.closing || s.gen != gen || s.zot != client {

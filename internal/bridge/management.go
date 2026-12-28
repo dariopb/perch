@@ -1,6 +1,7 @@
 package bridge
 
 import (
+	"encoding/json"
 	"sort"
 
 	"github.com/dariopb/zot-ahp/internal/ahphost"
@@ -19,6 +20,7 @@ type ManagedConnections struct {
 
 // ManagedSession is a detached management snapshot; it never contains tokens.
 type ManagedSession struct {
+	Agent          string                     `json:"agent"`
 	ID             string                     `json:"id"`
 	Resource       ahphost.URI                `json:"resource"`
 	Title          string                     `json:"title"`
@@ -37,14 +39,28 @@ type ManagedSession struct {
 	Model          *ahptypes.SessionModelInfo `json:"model,omitempty"`
 	Capabilities   *ModelCapabilities         `json:"capabilities,omitempty"`
 	Reasoning      string                     `json:"reasoning"`
-	Usage          *zotrpc.Accounting         `json:"usage,omitempty"`
+	Permissions    *string                    `json:"permissions,omitempty"`
+	// Backends without a running reasoning snapshot omit it rather than report off.
+	ReasoningUnknown bool               `json:"-"`
+	Usage            *zotrpc.Accounting `json:"usage,omitempty"`
+}
+
+func (m ManagedSession) MarshalJSON() ([]byte, error) {
+	type plain ManagedSession
+	if !m.ReasoningUnknown {
+		return json.Marshal(plain(m))
+	}
+	return json.Marshal(struct {
+		plain
+		Reasoning *string `json:"reasoning,omitempty"`
+	}{plain: plain(m)})
 }
 
 func (b *Bridge) managementSessionLocked(s *session) ManagedSession {
 	sum := b.summaryLocked(s)
 	id, _ := ahphost.SessionID(s.uri)
 	m := ManagedSession{
-		ID: id, Resource: s.uri, Title: sum.Title, Status: sum.Status,
+		ID: id, Agent: Provider, Resource: s.uri, Title: sum.Title, Status: sum.Status,
 		Lifecycle: b.host.SessionLocked(s.uri).Lifecycle, CWD: s.cwd,
 		CreatedAt: s.createdAt, ModifiedAt: sum.ModifiedAt,
 		Managed: b.opts.Endpoint == "", Starting: s.starting,

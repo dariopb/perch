@@ -21,6 +21,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/dariopb/zot-ahp/internal/agentusage"
 	"github.com/dariopb/zot-ahp/internal/ahphost"
 	"github.com/dariopb/zot-ahp/internal/zotcontinuous"
 	"github.com/dariopb/zot-ahp/internal/zotrpc"
@@ -90,6 +91,7 @@ type session struct {
 	model, reasoning string // what zot is currently set to
 	provider         string
 	accounting       *zotrpc.Accounting
+	contextUsage     *agentusage.ContextUsage
 	configuring      bool
 	configRevision   uint64
 	models           []zotrpc.Model // catalogue from this session's host
@@ -362,13 +364,7 @@ func eqStatus(a, b *ahptypes.SessionStatus) bool {
 }
 
 func (b *Bridge) bumpActiveLocked() {
-	n := int64(0)
-	for _, s := range b.sessions {
-		if !s.disposed {
-			n++
-		}
-	}
-	b.host.DispatchLocked(ahphost.RootURI, act(&ahptypes.RootActiveSessionsChangedAction{ActiveSessions: n}))
+	b.host.UpdateActiveSessionsLocked()
 }
 
 // ── Session lifecycle ───────────────────────────────────────────────────
@@ -384,6 +380,9 @@ func (b *Bridge) ResolveSessionConfig(ahptypes.ResolveSessionConfigParams) ahpty
 
 // CreateSession implements ahphost.Backend.
 func (b *Bridge) CreateSession(p ahptypes.CreateSessionParams) error {
+	if p.ActiveClient != nil && len(p.ActiveClient.Tools) > 0 && b.opts.Endpoint != "" {
+		return ahphost.Errorf(ahptypes.ErrorCodeInvalidParams, "Client tools require a bridge-managed Zot host")
+	}
 	if b.closing {
 		return fmt.Errorf("bridge is shutting down")
 	}
@@ -508,6 +507,16 @@ func (b *Bridge) startZotLocked(s *session, first bool) {
 	gen := s.gen
 	opts := b.opts.Zot
 	opts.CWD = s.cwd
+	if b.opts.Endpoint == "" {
+		dir, err := b.host.ClientToolsExtensionLocked(s.uri)
+		if err != nil {
+			s.starting = false
+			b.logf("client tool adapter could not start")
+			b.host.DispatchLocked(s.uri, act(&ahptypes.SessionCreationFailedAction{Error: ahptypes.ErrorInfo{ErrorType: "connection", Message: "Client tool adapter could not start"}}))
+			return
+		}
+		opts.Args = append(append([]string{}, opts.Args...), "--ext", dir)
+	}
 	if b.opts.RPCToken != "" {
 		opts.Env = append(append([]string{}, opts.Env...), "ZOTCORE_RPC_TOKEN="+b.opts.RPCToken)
 	}
@@ -702,6 +711,7 @@ func (b *Bridge) Shutdown() {
 		b.cancel()
 		b.host.CloseContentsLocked()
 		for _, s := range b.sessions {
+			b.host.CloseClientToolsLocked(s.uri)
 			if s.zot != nil {
 				procs = append(procs, s.zot)
 				s.zot.Close()
@@ -783,6 +793,13 @@ func (b *Bridge) onEventLocked(s *session, ev zotrpc.Event) {
 		}
 		s.configRevision = ev.State.Revision
 		changed := s.provider != ev.State.Provider || s.model != ev.State.Model
+		if changed {
+			s.contextUsage = nil
+			if s.mapper != nil {
+				s.mapper.contextTokens = nil
+				s.mapper.latestRoot = nil
+			}
+		}
 		s.model, s.reasoning, s.provider = ev.State.Model, ev.State.Reasoning, ev.State.Provider
 		if s.mapper != nil {
 			s.mapper.model = s.model
@@ -808,6 +825,8 @@ func (b *Bridge) onEventLocked(s *session, ev zotrpc.Event) {
 		b.logf("session %s: continuous conversation was reset externally", s.uri)
 		b.clearHistoryLocked(s.chat)
 		s.mapper = nil
+		s.contextUsage = nil
+		b.publishModelStateLocked(s)
 		b.publishLocked(s)
 		return
 	}
@@ -829,6 +848,10 @@ func (b *Bridge) onEventLocked(s *session, ev zotrpc.Event) {
 	}
 	for _, a := range s.mapper.handle(ev) {
 		b.host.DispatchLocked(s.chat, a)
+	}
+	if ev.Type == "usage" {
+		b.captureContextUsageLocked(s)
+		b.publishModelStateLocked(s)
 	}
 	b.publishLocked(s)
 }
@@ -904,6 +927,12 @@ func (b *Bridge) sessionForChannel(uri ahphost.URI) *session {
 
 // ValidateClientAction implements ahphost.Backend.
 func (b *Bridge) ValidateClientAction(channel ahphost.URI, action ahptypes.StateAction, clientID string) string {
+	if a, ok := action.Value.(*ahptypes.SessionActiveClientSetAction); ok && len(a.ActiveClient.Tools) > 0 && b.opts.Endpoint != "" {
+		return "Client tools require a bridge-managed Zot host; external hosts cannot load the adapter"
+	}
+	if _, ok := action.Value.(*ahptypes.ChatToolCallConfirmedAction); ok {
+		return "zot does not accept client tool confirmations"
+	}
 	if chat := b.host.ChatLocked(channel); chat != nil && chat.Interactivity != nil && *chat.Interactivity == ahptypes.ChatInteractivityReadOnly {
 		switch action.Value.(type) {
 		case *ahptypes.ChatIsReadChangedAction, *ahptypes.ChatIsArchivedChangedAction:

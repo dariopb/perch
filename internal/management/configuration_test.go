@@ -44,6 +44,12 @@ func TestConfigurationRouteStrictValidationAndAuthentication(t *testing.T) {
 	}{
 		{"model and reasoning", `{"model":"example","reasoning":"high"}`, "application/json", "Bearer secret", 200},
 		{"reasoning off", `{"reasoning":"off"}`, "application/json; charset=utf-8", "Bearer secret", 200},
+		{"Copilot minimal reasoning", `{"reasoning":"minimal"}`, "application/json", "Bearer secret", 200},
+		{"Copilot no reasoning", `{"reasoning":"none"}`, "application/json", "Bearer secret", 200},
+		{"permission policy", `{"permissions":"on"}`, "application/json", "Bearer secret", 200},
+		{"null permission policy", `{"permissions":null}`, "application/json", "Bearer secret", 400},
+		{"combined permission policy", `{"permissions":"on","reasoning":"high"}`, "application/json", "Bearer secret", 400},
+		{"empty permission policy", `{"permissions":""}`, "application/json", "Bearer secret", 400},
 		{"explicit empty reasoning", `{"reasoning":""}`, "application/json", "Bearer secret", 200},
 		{"provider and model", `{"provider":"example","model":"example"}`, "application/json", "Bearer secret", 200},
 		{"no auth", `{"reasoning":"high"}`, "application/json", "", 401},

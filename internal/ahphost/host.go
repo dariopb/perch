@@ -119,6 +119,9 @@ type Options struct {
 	Resources ResourceHandler
 	Logf      func(format string, args ...any)
 	Debug     bool
+	// ClientToolsExecutable is the zot-ahp executable used for private agent
+	// adapters. Empty uses the current executable (the CLI's default).
+	ClientToolsExecutable string
 }
 
 // Host is the AHP server state machine.
@@ -148,6 +151,8 @@ type Host struct {
 
 	conns        map[*Conn]struct{}
 	knownClients map[string]bool
+	toolServices map[URI]*toolService
+	toolCalls    map[string]*clientToolCall
 }
 
 // New creates a host. Call SetBackend before serving connections.
@@ -174,6 +179,8 @@ func New(opts Options, agents []ahptypes.AgentInfo) *Host {
 		messageResources: map[URI]messageResource{},
 		conns:            map[*Conn]struct{}{},
 		knownClients:     map[string]bool{},
+		toolServices:     map[URI]*toolService{},
+		toolCalls:        map[string]*clientToolCall{},
 	}
 }
 
@@ -199,6 +206,13 @@ func (h *Host) debugf(format string, args ...any) {
 
 // RootLocked returns the live root state.
 func (h *Host) RootLocked() *ahptypes.RootState { return h.root }
+
+// UpdateActiveSessionsLocked counts sessions across all agent backends.
+func (h *Host) UpdateActiveSessionsLocked() {
+	h.DispatchLocked(RootURI, ahptypes.StateAction{Value: &ahptypes.RootActiveSessionsChangedAction{
+		Type: ahptypes.ActionTypeRootActiveSessionsChanged, ActiveSessions: int64(len(h.sessions)),
+	}})
+}
 
 // SessionLocked returns the live state of a session channel.
 func (h *Host) SessionLocked(uri URI) *ahptypes.SessionState { return h.sessions[uri] }
@@ -240,6 +254,11 @@ func (h *Host) CreateChangesetLocked(uri URI, state *ahptypes.ChangesetState) {
 // DeleteChannelLocked removes a channel and drops its
 // subscriptions.
 func (h *Host) DeleteChannelLocked(uri URI) {
+	if KindOf(uri) == KindSession {
+		h.CloseClientToolsLocked(uri)
+	} else {
+		h.cancelClientToolsLocked("", uri, "")
+	}
 	delete(h.sessions, uri)
 	delete(h.chats, uri)
 	h.pruneMessageResourcesLocked()
@@ -330,6 +349,11 @@ func (h *Host) DispatchLocked(channel URI, action ahptypes.StateAction) {
 		h.debugf("dropping server action %s for unknown channel %s", ActionType(action), channel)
 		return
 	}
+	if reason := validateReducerInput(action); reason != "" {
+		h.logf("dropping invalid server action %s on %s: %s", ActionType(action), channel, reason)
+		return
+	}
+	h.beforeToolActionLocked(channel, action)
 	h.reduceLocked(channel, action)
 	h.commitLocked(ahptypes.ActionEnvelope{Channel: channel, Action: action})
 }

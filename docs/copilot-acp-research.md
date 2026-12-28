@@ -2,14 +2,18 @@
 
 Research date: 2026-11-29. This is a design note, not an implementation.
 
+Follow-up [CLI-only ACP/TUI test](copilot-cli-sharing-test.md): on installed Copilot 1.0.121-2, a separate TUI resumes saved ACP history, warns that the session is in use, and does not synchronize live turns even after forced resume. The original probe descriptions below record their narrower scope at the time of research.
+
+**Current decision:** implement **ACP over stdio**, as requested, for straightforward per-session working-directory selection. The [README](../README.md#copilot-cli-via-acp) documents the implemented two-agent router, startup flags, approvals, cancellation and restoration. Native AHP remains a validated fixed-workspace alternative for future work; its successful default-directory test did not establish arbitrary client-supplied directory support.
+
 ## Conclusions
 
 - The documented Copilot integration protocol is **ACP (Agent Client Protocol)**, presumably what the request calls “AHC”. AHP is **Agent Host Protocol**. They are different layers.
 - **AHP supports multiple agent types behind one host/listener.** Publish both `zot` and `copilot` in root `agents`, and route session creation by `provider`.
-- Keep the existing zot continuous integration; add a Copilot ACP backend. Multiple AHP listeners are not required.
-- Start with a bridge-owned `copilot --acp --stdio` process per Copilot AHP session. A shared ACP process or external TCP endpoint can be a later optimization.
-- Multiple AHP clients can share a Copilot session through this bridge. **Simultaneous attachment of the native Copilot TUI to that ACP-owned session is a separate, unproven capability**, not something ACP guarantees.
-- Copilot also has native AHP functionality. Follow-up [native AHP research](copilot-native-ahp-research.md) verifies anonymous SDK/runtime-controlled hosting and AHP 1.1.0 root access locally. Ordinary CLI hosting still requires GitHub resource authentication; historical `--ahp-host` is not the installed binary's current flag. Native TUI sharing remains untested.
+- Keep the existing zot continuous integration; add a Copilot ACP backend behind a shared frontend provider/session router. Multiple frontend AHP listeners are not required.
+- Launch one bridge-owned `copilot --acp --stdio` subprocess per session and pass its absolute cwd through `session/new`/`session/load`. Copilot uses existing CLI credentials; no separate controller login is required.
+- Multiple AHP clients can share a Copilot session through this bridge. **A separate native TUI launched with `--session-id` does not live-share the running stdio ACP session on the tested CLI version**; forcing resume causes divergent live histories. See the [targeted test](copilot-cli-sharing-test.md).
+- Copilot native AHP now has successful CLI-only [validation](copilot-native-ahp-validation.md), including bidirectional native TUI sharing. Shared GitHub-token authentication works without SDK/runtime control, tunnels or a new login. Ordinary CLI hosting still authenticates the downstream client; the bridge can handle that privately.
 
 ## Evidence: AHP already supports this
 

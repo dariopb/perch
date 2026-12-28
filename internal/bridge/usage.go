@@ -7,6 +7,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/dariopb/zot-ahp/internal/agentusage"
 	"github.com/dariopb/zot-ahp/internal/zotrpc"
 	"github.com/microsoft/agent-host-protocol/clients/go/ahptypes"
 )
@@ -203,5 +204,25 @@ func (b *Bridge) setContextWindowLocked(s *session) {
 			s.mapper.contextWindow = model.ContextWindow
 			return
 		}
+	}
+}
+
+func (b *Bridge) captureContextUsageLocked(s *session) {
+	m := s.mapper
+	if m == nil || !m.hasUsage {
+		return
+	}
+	s.contextUsage = nil
+	if m.contextTokens == nil {
+		return
+	}
+	const maxTokens = 1<<53 - 1
+	if *m.contextTokens < 0 || *m.contextTokens > maxTokens || m.contextWindow < 0 || m.contextWindow > maxTokens {
+		b.logf("session %s: invalid context usage measurement", s.uri)
+		return
+	}
+	s.contextUsage = &agentusage.ContextUsage{
+		UsedTokens: *m.contextTokens, MaxTokens: m.contextWindow,
+		Scope: agentusage.RootConversation, Measurement: agentusage.LastModelRequest, Model: m.model,
 	}
 }

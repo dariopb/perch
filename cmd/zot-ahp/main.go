@@ -20,8 +20,12 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/dariopb/zot-ahp/internal/agentrouter"
 	"github.com/dariopb/zot-ahp/internal/ahphost"
 	"github.com/dariopb/zot-ahp/internal/bridge"
+	"github.com/dariopb/zot-ahp/internal/clienttools"
+	"github.com/dariopb/zot-ahp/internal/copilotacp"
+	"github.com/dariopb/zot-ahp/internal/copilotbridge"
 	"github.com/dariopb/zot-ahp/internal/management"
 	"github.com/dariopb/zot-ahp/internal/zotcontinuous"
 	"github.com/dariopb/zot-ahp/internal/zotrpc"
@@ -88,6 +92,8 @@ type config struct {
 	noToken, debug                                                      bool
 	sequentialTools                                                     bool
 	zotArgs                                                             []string
+	agents, copilotArgs                                                 []string
+	copilot, defaultAgent                                               string
 }
 
 // Split only at the explicit separator; positional bridge arguments are errors.
@@ -101,8 +107,9 @@ func splitArgs(args []string) ([]string, []string) {
 }
 func command(zotArgs []string, serve func(context.Context, config) error) *cli.Command {
 	return &cli.Command{
-		Name: "zot-ahp", Usage: "Expose zot continuous sessions over the Agent Host Protocol", Version: version,
-		UsageText: "zot-ahp [flags] [-- zot flags...]",
+		Name: "zot-ahp", Usage: "Expose zot continuous and Copilot ACP sessions over the Agent Host Protocol", Version: version,
+		DisableSliceFlagSeparator: true,
+		UsageText:                 "zot-ahp [flags] [-- zot flags...]",
 		Flags: []cli.Flag{
 			&cli.StringFlag{Name: "server-name", Value: "zot-ahp", Usage: "Agent host name advertised in AHP serverInfo"},
 			&cli.StringFlag{Name: "agent-name", Value: "zot", Usage: "Agent display name advertised to AHP clients"},
@@ -111,6 +118,10 @@ func command(zotArgs []string, serve func(context.Context, config) error) *cli.C
 			&cli.BoolFlag{Name: "no-token", Usage: "Disable AHP connection authentication for this run"},
 			&cli.StringFlag{Name: "cwd", Usage: "Working directory (for external hosts, must match their local project)"},
 			&cli.StringFlag{Name: "zot", Value: "zot", Usage: "Zot executable for managed hosts and printed TUI commands"},
+			&cli.StringSliceFlag{Name: "agents", Value: []string{"zot"}, Usage: "Enabled agents: zot,copilot (comma-separated)"},
+			&cli.StringFlag{Name: "default-agent", Usage: "Default agent for new sessions (zot when enabled, otherwise the first enabled agent)"},
+			&cli.StringFlag{Name: "copilot", Value: "copilot", Usage: "Copilot CLI executable for managed ACP sessions"},
+			&cli.StringSliceFlag{Name: "copilot-arg", Usage: "One Copilot CLI argument; repeat as needed (e.g. --copilot-arg=--model=gpt-5.3-codex)"},
 			&cli.BoolFlag{Name: "debug", Usage: "Log AHP messages and actions (may contain sensitive data)"},
 			&cli.BoolFlag{Name: "sequential-tools", Usage: "Run managed tool rounds sequentially instead of the parallel default (all tools, including subagents)"},
 			&cli.StringFlag{Name: "endpoint", Usage: "Attach to an existing continuous Unix socket or host:port; never stop its host"},
@@ -124,6 +135,11 @@ func command(zotArgs []string, serve func(context.Context, config) error) *cli.C
 				return errors.New("unexpected positional arguments; put zot flags after --")
 			}
 			cfg := config{serverName: cmd.String("server-name"), agentName: cmd.String("agent-name"), host: cmd.String("host"), port: cmd.Int("port"), noToken: cmd.Bool("no-token"), cwd: cmd.String("cwd"), zot: cmd.String("zot"), debug: cmd.Bool("debug"), sequentialTools: cmd.Bool("sequential-tools"), endpoint: cmd.String("endpoint"), tokenFile: cmd.String("endpoint-token-file"), tlsCA: cmd.String("endpoint-tls-ca"), conversation: cmd.String("conversation"), workspace: cmd.String("workspace"), zotArgs: zotArgs}
+			cfg.copilotArgs = cmd.StringSlice("copilot-arg")
+			for _, value := range cmd.StringSlice("agents") {
+				cfg.agents = append(cfg.agents, strings.Split(value, ",")...)
+			}
+			cfg.copilot, cfg.defaultAgent = cmd.String("copilot"), cmd.String("default-agent")
 			if err := cfg.validate(); err != nil {
 				return err
 			}
@@ -131,7 +147,46 @@ func command(zotArgs []string, serve func(context.Context, config) error) *cli.C
 		},
 	}
 }
+func (c config) hasAgent(provider string) bool {
+	if len(c.agents) == 0 {
+		return provider == "zot"
+	}
+	for _, p := range c.agents {
+		if p == provider {
+			return true
+		}
+	}
+	return false
+}
+func (c config) defaultProvider() string {
+	if c.defaultAgent != "" {
+		return c.defaultAgent
+	}
+	if c.hasAgent("zot") {
+		return "zot"
+	}
+	return c.agents[0]
+}
 func (c config) validate() error {
+	seen := map[string]bool{}
+	for _, p := range c.agents {
+		if (p != "zot" && p != "copilot") || seen[p] {
+			return fmt.Errorf("invalid or repeated agent: %s", p)
+		}
+		seen[p] = true
+	}
+	if !c.hasAgent(c.defaultProvider()) {
+		return errors.New("default-agent must be enabled by --agents")
+	}
+	if !c.hasAgent("zot") && (c.endpoint != "" || c.sequentialTools || len(c.zotArgs) != 0) {
+		return errors.New("zot endpoint, scheduling and forwarded arguments require the zot agent")
+	}
+	if len(c.copilotArgs) > 0 && !c.hasAgent("copilot") {
+		return errors.New("copilot arguments require --agents copilot or --agents zot,copilot")
+	}
+	if err := copilotacp.ValidateArgs(c.copilotArgs); err != nil {
+		return err
+	}
 	if strings.TrimSpace(c.serverName) == "" || strings.TrimSpace(c.agentName) == "" {
 		return errors.New("server-name and agent-name must not be empty or whitespace")
 	}
@@ -244,7 +299,7 @@ func run(ctx context.Context, cfg config) error {
 	// Keep durable sessions alongside settings, including when ZOT_AHP_DIR
 	// overrides the application's private directory. External hosts are untouched.
 	sessionsDir := ""
-	if endpoint == "" {
+	if endpoint == "" || cfg.hasAgent("copilot") {
 		sessionsDir = filepath.Join(filepath.Dir(path), "sessions")
 		unlock, err := lockSessions(sessionsDir)
 		if err != nil {
@@ -253,9 +308,14 @@ func run(ctx context.Context, cfg config) error {
 		defer unlock() // Runs after bridge shutdown.
 	}
 	zopts := zotrpc.Options{Binary: cfg.zot, CWD: cwd, Args: cfg.zotArgs}
-	probeCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
-	state, models, probeErr := zotcontinuous.Probe(probeCtx, zotcontinuous.Options{Zot: zopts, Endpoint: endpoint, Token: endpointToken, TLSCA: tlsCA, Conversation: cfg.conversation})
-	cancel()
+	var state zotrpc.State
+	var models []zotrpc.Model
+	var probeErr error
+	if cfg.hasAgent("zot") {
+		probeCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
+		state, models, probeErr = zotcontinuous.Probe(probeCtx, zotcontinuous.Options{Zot: zopts, Endpoint: endpoint, Token: endpointToken, TLSCA: tlsCA, Conversation: cfg.conversation})
+		cancel()
+	}
 	if ctx.Err() != nil {
 		return nil
 	}
@@ -264,16 +324,30 @@ func run(ctx context.Context, cfg config) error {
 			return fmt.Errorf("connect to external zot host: %w", probeErr)
 		}
 		logger.Printf("warning: could not query managed zot host: %v", probeErr)
-	} else {
+	} else if cfg.hasAgent("zot") {
 		logger.Printf("zot provider %q, model %q, %d models available", state.Provider, state.Model, len(models))
 	}
 	h := ahphost.New(ahphost.Options{ServerName: cfg.serverName, ServerVersion: version, DefaultDirectory: ahphost.PathToFileURI(cwd), Resources: &ahphost.LocalFiles{}, Logf: logger.Printf, Debug: cfg.debug}, nil)
-	h.Do(func() { h.RootLocked().Agents = append(h.RootLocked().Agents, bridge.AgentInfo(state, models)) })
+	h.Do(func() {
+		if cfg.hasAgent("zot") {
+			h.RootLocked().Agents = append(h.RootLocked().Agents, bridge.AgentInfo(state, models))
+		}
+		if cfg.hasAgent("copilot") {
+			h.RootLocked().Agents = append(h.RootLocked().Agents, copilotbridge.AgentInfo())
+		}
+	})
 	reasoning := state.Reasoning
 	if reasoning == "" {
 		reasoning = "off"
 	}
-	b := bridge.New(h, bridge.Options{AgentName: cfg.agentName, SessionsDir: sessionsDir, AttachmentDir: filepath.Join(filepath.Dir(path), "attachments"), Zot: zopts, SequentialTools: cfg.sequentialTools, Endpoint: endpoint, EndpointToken: endpointToken, EndpointTokenFile: tokenFile, EndpointTLSCA: tlsCA, Conversation: cfg.conversation, Workspace: cfg.workspace, DefaultCWD: cwd, DefaultModel: state.Model, DefaultReasoning: reasoning, Logf: logger.Printf})
+	backends := map[string]agentrouter.Backend{}
+	if cfg.hasAgent("zot") {
+		backends["zot"] = bridge.New(h, bridge.Options{AgentName: cfg.agentName, SessionsDir: sessionsDir, AttachmentDir: filepath.Join(filepath.Dir(path), "attachments"), Zot: zopts, SequentialTools: cfg.sequentialTools, Endpoint: endpoint, EndpointToken: endpointToken, EndpointTokenFile: tokenFile, EndpointTLSCA: tlsCA, Conversation: cfg.conversation, Workspace: cfg.workspace, DefaultCWD: cwd, DefaultModel: state.Model, DefaultReasoning: reasoning, Logf: logger.Printf})
+	}
+	if cfg.hasAgent("copilot") {
+		backends["copilot"] = copilotbridge.New(h, copilotbridge.Options{ACP: copilotacp.Options{Binary: cfg.copilot, Args: cfg.copilotArgs}, DefaultCWD: cwd, SessionsDir: filepath.Join(sessionsDir, "copilot"), Logf: logger.Printf})
+	}
+	b := agentrouter.New(h, backends, cfg.defaultProvider())
 	defer b.Shutdown()
 	srv := &ahphost.WebSocketServer{Host: h, Token: token}
 	addr := net.JoinHostPort(st.Host, strconv.Itoa(st.Port))
@@ -294,7 +368,7 @@ func run(ctx context.Context, cfg config) error {
 	fmt.Fprintf(os.Stderr, "Management API: http://%s/api (same connection token; Bearer authentication recommended)\n", ln.Addr().String())
 	fmt.Fprintln(os.Stderr, "In VS Code: Chat: Open Agents Window → Agents: Add Remote Agent Host... → paste the URL above.")
 	if endpoint == "" {
-		logger.Printf("managed mode: persistent sessions in %s; each session owns its continuous host", sessionsDir)
+		logger.Printf("managed mode: persistent sessions in %s; managed sessions own their agent processes", sessionsDir)
 	} else {
 		logger.Printf("external mode: attaching to %s; bridge shutdown only detaches", endpoint)
 	}
@@ -306,17 +380,50 @@ func run(ctx context.Context, cfg config) error {
 		// The startup probe is temporary and cannot be used as a TUI endpoint.
 		var createErr error
 		h.Do(func() {
-			createErr = b.CreateSession(ahptypes.CreateSessionParams{Channel: ahphost.SessionURI("initial")})
+			id := "initial"
+			if cfg.defaultProvider() == "copilot" {
+				id = "copilot-initial"
+			}
+			createErr = b.CreateSession(ahptypes.CreateSessionParams{Channel: ahphost.SessionURI(id)})
 		})
 		if createErr != nil {
 			return fmt.Errorf("create initial session: %w", createErr)
 		}
-		logger.Printf("initial session: open it in VS Code to share the TUI conversation; run the attachment command on this machine")
+		if cfg.defaultProvider() == "zot" {
+			logger.Printf("initial session: open it in VS Code to share the TUI conversation; run the attachment command on this machine")
+		} else {
+			logger.Printf("initial session: open it in the AHP client (Copilot ACP; no live native TUI attachment)")
+		}
 	} else {
-		logger.Printf("restored %d sessions; open them in VS Code or run their printed TUI attachment commands", restored)
+		if cfg.hasAgent("zot") {
+			logger.Printf("restored %d sessions; open them in VS Code or run their printed zot TUI attachment commands", restored)
+		} else {
+			logger.Printf("restored %d sessions; open them in the AHP client", restored)
+		}
+	}
+	// ACP advertises its models after session/new, not initialize. Keep one
+	// normal persistent Copilot session available when enabling the backend.
+	if cfg.hasAgent("copilot") {
+		var createErr error
+		h.Do(func() {
+			for _, s := range b.ListSessions() {
+				if s.Provider == "copilot" {
+					return
+				}
+			}
+			id := "copilot-initial"
+			for n := 2; h.SessionLocked(ahphost.SessionURI(id)) != nil; n++ {
+				id = fmt.Sprintf("copilot-initial-%d", n)
+			}
+			provider := "copilot"
+			createErr = b.CreateSession(ahptypes.CreateSessionParams{Channel: ahphost.SessionURI(id), Provider: &provider})
+		})
+		if createErr != nil {
+			return fmt.Errorf("create Copilot startup session: %w", createErr)
+		}
 	}
 	if token == "" && st.Host != "127.0.0.1" && st.Host != "localhost" && st.Host != "::1" {
-		logger.Printf("warning: listening on %s without a token; anyone who can reach it can run zot as you", st.Host)
+		logger.Printf("warning: listening on %s without a token; anyone who can reach it can run enabled agents as you", st.Host)
 	}
 	select {
 	case <-ctx.Done():
@@ -329,6 +436,13 @@ func run(ctx context.Context, cfg config) error {
 	return nil
 }
 func main() {
+	if len(os.Args) == 4 && os.Args[1] == "--internal-client-tools" {
+		if err := clienttools.Run(context.Background(), os.Args[2], os.Args[3], os.Stdin, os.Stdout); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		return
+	}
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
 	args, zotArgs := splitArgs(os.Args)

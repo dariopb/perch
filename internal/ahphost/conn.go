@@ -129,7 +129,20 @@ func (h *Host) Serve(ctx context.Context, t Transport) {
 	}
 	h.Do(func() { h.conns[c] = struct{}{} })
 	defer func() {
-		h.Do(func() { delete(h.conns, c) })
+		h.Do(func() {
+			delete(h.conns, c)
+			if c.clientID != "" && !h.clientConnectedLocked(c.clientID) {
+				h.cancelClientToolsLocked("", "", c.clientID)
+				for uri, s := range h.sessions {
+					for _, active := range s.ActiveClients {
+						if active.ClientId == c.clientID {
+							h.DispatchLocked(uri, toolAction("session/activeClientRemoved", map[string]any{"clientId": c.clientID}))
+							break
+						}
+					}
+				}
+			}
+		})
 		c.close()
 	}()
 
@@ -289,8 +302,19 @@ func (h *Host) dispatchRequestLocked(c *Conn, req *inbound) (any, error) {
 		if h.sessions[p.Channel] != nil {
 			return nil, Errorf(ahptypes.ErrorCodeSessionAlreadyExists, "Session already exists: "+p.Channel)
 		}
+		if p.ActiveClient != nil && p.ActiveClient.ClientId != c.clientID {
+			return nil, invalidParams("activeClient.clientId must match the connection")
+		}
+		if p.ActiveClient != nil {
+			if _, reason := h.validateToolActionLocked(p.Channel, ahptypes.StateAction{Value: &ahptypes.SessionActiveClientSetAction{ActiveClient: *p.ActiveClient}}, c.clientID); reason != "" {
+				return nil, invalidParams(reason)
+			}
+		}
 		if err := h.backend.CreateSession(p); err != nil {
 			return nil, err
+		}
+		if p.ActiveClient != nil {
+			h.DispatchLocked(p.Channel, ahptypes.StateAction{Value: &ahptypes.SessionActiveClientSetAction{Type: ahptypes.ActionTypeSessionActiveClientSet, ActiveClient: *p.ActiveClient}})
 		}
 		return nil, nil
 	case "disposeSession":
@@ -531,6 +555,9 @@ var clientDispatchable = map[ahptypes.ActionType]bool{
 	ahptypes.ActionTypeRootConfigChanged:           true,
 	ahptypes.ActionTypeChatTurnStarted:             true,
 	ahptypes.ActionTypeChatTurnCancelled:           true,
+	ahptypes.ActionTypeChatToolCallConfirmed:       true,
+	ahptypes.ActionTypeChatToolCallComplete:        true,
+	ahptypes.ActionTypeChatToolCallContentChanged:  true,
 	ahptypes.ActionTypeChatPendingMessageSet:       true,
 	ahptypes.ActionTypeChatPendingMessageRemoved:   true,
 	ahptypes.ActionTypeChatQueuedMessagesReordered: true,
@@ -572,13 +599,30 @@ func (h *Host) dispatchClientActionLocked(c *Conn, p ahptypes.DispatchActionPara
 		reject(string(typ) + " does not belong on " + channel)
 		return
 	}
-	if reason := h.backend.ValidateClientAction(channel, p.Action, c.clientID); reason != "" {
+	if reason := validateReducerInput(p.Action); reason != "" {
 		reject(reason)
 		return
 	}
+	handled, reason := h.validateToolActionLocked(channel, p.Action, c.clientID)
+	if reason != "" {
+		reject(reason)
+		return
+	}
+	if !handled {
+		if reason := h.backend.ValidateClientAction(channel, p.Action, c.clientID); reason != "" {
+			reject(reason)
+			return
+		}
+	}
+	h.beforeToolActionLocked(channel, p.Action)
 	h.reduceLocked(channel, p.Action)
 	h.commitLocked(ahptypes.ActionEnvelope{Channel: channel, Action: p.Action, Origin: origin})
-	h.backend.AfterClientAction(channel, p.Action, c.clientID)
+	if v, ok := p.Action.Value.(*ahptypes.ChatToolCallCompleteAction); ok {
+		h.finishClientToolLocked(v.ToolCallId, v.Result)
+	}
+	if !handled {
+		h.backend.AfterClientAction(channel, p.Action, c.clientID)
+	}
 }
 
 func strPtr(s string) *string {

@@ -52,6 +52,18 @@ func configCode(err error) string {
 	}
 	return ""
 }
+
+func TestZotRejectsUnadvertisedPermissionPolicy(t *testing.T) {
+	b, _ := configureFixture(t, func(context.Context, zotrpc.InferenceConfig) (zotrpc.State, error) {
+		t.Error("permission policy reached Zot inference writer")
+		return zotrpc.State{}, nil
+	})
+	on := "on"
+	if _, err := b.ConfigureManagementSession(context.Background(), "s", SessionConfig{Permissions: &on}); configCode(err) != "unsupported" {
+		t.Fatal("unsupported permissions accepted", err)
+	}
+}
+
 func TestConfigurationDoesNotHoldHostLockAndRejectsConcurrentAdmission(t *testing.T) {
 	started, release := make(chan struct{}), make(chan struct{})
 	b, s := configureFixture(t, func(ctx context.Context, p zotrpc.InferenceConfig) (zotrpc.State, error) {

@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/dariopb/zot-ahp/internal/agentusage"
 	"github.com/dariopb/zot-ahp/internal/ahphost"
 	"github.com/dariopb/zot-ahp/internal/zotrpc"
 	"github.com/microsoft/agent-host-protocol/clients/go/ahptypes"
@@ -90,7 +91,14 @@ func (b *Bridge) publishModelStateLocked(s *session) {
 		Usage        *zotrpc.Accounting         `json:"usage,omitempty"`
 	}{model, caps, s.reasoning, s.accounting})
 	st := b.host.SessionLocked(s.uri)
-	if bytes.Equal(st.Meta["zot"], value) {
+	if s.contextUsage != nil && s.contextUsage.Model != "" && s.contextUsage.Model != s.model {
+		s.contextUsage = nil
+	}
+	var contextValue json.RawMessage
+	if s.contextUsage != nil {
+		contextValue, _ = json.Marshal(s.contextUsage)
+	}
+	if bytes.Equal(st.Meta["zot"], value) && bytes.Equal(st.Meta[agentusage.ContextKey], contextValue) {
 		return
 	}
 	meta := make(map[string]json.RawMessage, len(st.Meta)+1)
@@ -98,6 +106,11 @@ func (b *Bridge) publishModelStateLocked(s *session) {
 		meta[k] = v
 	}
 	meta["zot"] = value
+	if contextValue != nil {
+		meta[agentusage.ContextKey] = contextValue
+	} else {
+		delete(meta, agentusage.ContextKey)
+	}
 	b.host.DispatchLocked(s.uri, ahptypes.StateAction{Value: &ahptypes.SessionMetaChangedAction{
 		Type: ahptypes.ActionTypeSessionMetaChanged, Meta: meta,
 	}})

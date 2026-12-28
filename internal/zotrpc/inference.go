@@ -27,7 +27,7 @@ func (p InferenceConfig) Validate() error {
 	}
 	if p.Reasoning != nil {
 		switch *p.Reasoning {
-		case "", "off", "minimum", "low", "medium", "high", "xhigh", "max":
+		case "", "off", "none", "minimum", "minimal", "low", "medium", "high", "xhigh", "max":
 		default:
 			return errors.New("invalid reasoning level")
 		}

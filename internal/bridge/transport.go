@@ -134,10 +134,14 @@ func (b *Bridge) loadHistoryLocked(s *session, c *zotcontinuous.Client) {
 				for _, a := range s.mapper.handle(ev) {
 					b.host.DispatchLocked(s.chat, a)
 				}
+				if ev.Type == "usage" {
+					b.captureContextUsageLocked(s)
+				}
 			}
 		}
 	}
 	initial := c.Initial()
+	b.publishModelStateLocked(s)
 	b.setHistoryWindowLocked(s, b.host.ChatLocked(s.chat), initial.Conversation.ID, initial.HistoryBefore, initial.HistoryFloor, initial.More)
 	b.publishLocked(s)
 }
