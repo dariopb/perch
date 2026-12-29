@@ -207,7 +207,12 @@ type persistenceCLI struct {
 
 func startPersistenceCLI(t *testing.T, ctx context.Context, bin, fake, cwd, settingsDir string) *persistenceCLI {
 	t.Helper()
-	cmd := exec.CommandContext(ctx, bin, "--no-token", "--cwd", cwd, "--zot", fake)
+	return startPersistenceCLIWithArgs(t, ctx, bin, cwd, settingsDir, "--zot", fake)
+}
+
+func startPersistenceCLIWithArgs(t *testing.T, ctx context.Context, bin, cwd, settingsDir string, args ...string) *persistenceCLI {
+	t.Helper()
+	cmd := exec.CommandContext(ctx, bin, append([]string{"--no-token", "--cwd", cwd}, args...)...)
 	cmd.Env = append(os.Environ(), "PERCH_DIR="+settingsDir, "ZOT_HOME="+filepath.Join(cwd, "zot-home"))
 	stderr, err := cmd.StderrPipe()
 	if err != nil {

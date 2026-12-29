@@ -33,6 +33,9 @@ const (
 	changesetScheme = "ahp-changeset:/"
 )
 
+// ToolPermissionKindMetaKey carries the ACP kind of an AHP tool confirmation.
+const ToolPermissionKindMetaKey = "perch.toolPermissionKind"
+
 // Kind is a channel kind.
 type Kind int
 

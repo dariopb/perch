@@ -19,6 +19,7 @@ type tokenTotal struct {
 	Model        string `json:"model"`
 	InputTokens  int64  `json:"inputTokens"`
 	OutputTokens int64  `json:"outputTokens"`
+	CachedTokens *int64 `json:"cachedTokens,omitempty"`
 }
 
 type usageCounts struct {
@@ -93,7 +94,7 @@ func (b *Bridge) usageEvent(s *session, raw json.RawMessage) error {
 			if key != "" && s.usageSeen[key] {
 				return
 			}
-			total := s.usageTotals[data.Model]
+			total, seenModel := s.usageTotals[data.Model]
 			if total.InputTokens > maxUsageTokens-*data.InputTokens || total.OutputTokens > maxUsageTokens-*data.OutputTokens {
 				b.opts.Logf("copilot model usage totals exceeded the supported range")
 				return
@@ -105,6 +106,14 @@ func (b *Bridge) usageEvent(s *session, raw json.RawMessage) error {
 			// Copilot inputTokens already includes cache reads and writes.
 			total.InputTokens += *data.InputTokens
 			total.OutputTokens += *data.OutputTokens
+			if data.CacheReadTokens == nil {
+				total.CachedTokens = nil
+			} else if !seenModel {
+				total.CachedTokens = data.CacheReadTokens
+			} else if total.CachedTokens != nil {
+				cached := *total.CachedTokens + *data.CacheReadTokens
+				total.CachedTokens = &cached
+			}
 			s.usageTotals[data.Model] = total
 			if event.AgentID == "" {
 				s.latestUsage = &data

@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/dariopb/perch/internal/agentusage"
+	"github.com/dariopb/perch/internal/ahphost"
 	"github.com/microsoft/agent-host-protocol/clients/go/ahptypes"
 )
 
@@ -234,6 +235,7 @@ func (b *Bridge) permission(s *session, ctx context.Context, raw json.RawMessage
 		ToolCall  struct {
 			ToolCallID string          `json:"toolCallId"`
 			Title      string          `json:"title"`
+			Kind       string          `json:"kind"`
 			RawInput   json.RawMessage `json:"rawInput"`
 		} `json:"toolCall"`
 		Options []struct {
@@ -282,7 +284,19 @@ func (b *Bridge) permission(s *session, ctx context.Context, raw json.RawMessage
 		}
 		accepted = true
 		t.ready = true
-		b.emit(s, "chat/toolCallReady", map[string]any{"turnId": s.turn, "toolCallId": p.ToolCall.ToolCallID, "invocationMessage": t.title, "toolInput": t.input, "options": options})
+		ready := map[string]any{"turnId": s.turn, "toolCallId": p.ToolCall.ToolCallID, "invocationMessage": t.title, "toolInput": t.input, "options": options}
+		var label string
+		switch p.ToolCall.Kind {
+		case "fetch":
+			label = "Allow network access?"
+		case "execute":
+			label = "Allow shell execution?"
+		}
+		if label != "" {
+			ready["confirmationTitle"] = label
+			ready["_meta"] = map[string]string{ahphost.ToolPermissionKindMetaKey: p.ToolCall.Kind}
+		}
+		b.emit(s, "chat/toolCallReady", ready)
 		b.publish(s)
 	})
 	selected := ""
@@ -313,6 +327,7 @@ func (b *Bridge) catalog(s *session, r sessionResult) {
 		}
 	}
 	if r.ConfigOptions != nil {
+		s.modelConfigID = ""
 		s.reasoning = nil
 		s.permissionPolicy = nil
 		s.contextTier = ""
@@ -329,6 +344,9 @@ func (b *Bridge) catalog(s *session, r sessionResult) {
 				s.reasoning = &copy
 			}
 			if o.Category == "model" || o.ID == "model" {
+				if o.Type == "select" && len(o.Options) > 0 {
+					s.modelConfigID = o.ID
+				}
 				_ = json.Unmarshal(o.CurrentValue, &s.model)
 				for _, m := range o.Options {
 					if m.Value != "" {

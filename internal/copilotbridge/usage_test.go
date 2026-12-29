@@ -31,6 +31,10 @@ func TestCopilotUsageSubscriptionTotalsAndContext(t *testing.T) {
 		for _, total := range totals {
 			input += total.InputTokens
 			output += total.OutputTokens
+			if total.Model == "child-model" && total.CachedTokens != nil ||
+				total.Model != "child-model" && (total.CachedTokens == nil || *total.CachedTokens != 140) {
+				t.Errorf("invalid model cache subtotal: %+v", total)
+			}
 		}
 		if input != 250 || output != 34 {
 			t.Errorf("turn consumption includes duplicate or double-counted cache: %d / %d", input, output)

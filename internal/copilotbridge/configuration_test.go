@@ -51,6 +51,16 @@ func TestReasoningConfigurationPublishesConfirmedStateWithoutPrompt(t *testing.T
 	if _, err := b.ConfigureManagementSession(context.Background(), "s", bridge.SessionConfig{Model: &model, Reasoning: &high}); configurationCode(err) != "unsupported" {
 		t.Fatal("non-atomic model and reasoning update accepted")
 	}
+	out, err := b.ConfigureManagementSession(context.Background(), "s", bridge.SessionConfig{Model: &model})
+	if err != nil || out.Model == nil || out.Model.Id != model || !out.ReasoningUnknown {
+		t.Fatal("idle model change was not confirmed with fresh reasoning options", out, err)
+	}
+	h.Do(func() {
+		chat := h.ChatLocked(ahphost.ChatURI("s"))
+		if chat.ActiveTurn != nil || len(chat.Turns) != 0 {
+			t.Error("model configuration sent a prompt")
+		}
+	})
 	start(t, c, "s", "change-model", "fixture", &ahptypes.ModelSelection{Id: model})
 	wait(t, h, func() bool { return b.sessions[ahphost.SessionURI("s")].model == model })
 	settled(t, b, h, "s")

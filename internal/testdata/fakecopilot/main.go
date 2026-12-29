@@ -213,6 +213,13 @@ func main() {
 				}
 				if strings.Contains(text, "permission") {
 					tool := map[string]any{"toolCallId": "tool-1", "title": "Test tool", "status": "pending", "content": []any{}, "rawInput": map[string]string{"command": "fake"}}
+					switch text {
+					case "permission fetch":
+						tool["kind"] = "fetch"
+						tool["rawInput"] = map[string]string{"url": "https://example.com/"}
+					case "permission execute":
+						tool["kind"] = "execute"
+					}
 					update(current, map[string]any{"sessionUpdate": "tool_call", "toolCallId": "tool-1", "title": "Test tool", "status": "pending", "content": []any{}})
 					ch := make(chan json.RawMessage, 1)
 					mu.Lock()

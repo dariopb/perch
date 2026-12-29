@@ -14,11 +14,10 @@ func configError(code, message string) error {
 	return &bridge.ConfigurationError{Code: code, Message: message}
 }
 
-// ACP has no atomic model-and-effort update. Keep model selection on the
-// existing turn path and admit only one advertised session setting here.
+// ACP has no atomic model-and-effort update; admit one setting at a time.
 func (b *Bridge) ConfigureManagementSession(ctx context.Context, id string, p bridge.SessionConfig) (bridge.ManagedSession, error) {
-	if p.Model != nil || p.Provider != nil {
-		return bridge.ManagedSession{}, configError("unsupported", "Select Copilot models per message; atomic model and reasoning changes are not supported")
+	if p.Provider != nil || p.Model != nil && p.Reasoning != nil {
+		return bridge.ManagedSession{}, configError("unsupported", "Copilot model and reasoning changes must be separate")
 	}
 	if err := p.Validate(); err != nil {
 		return bridge.ManagedSession{}, configError("invalid_config", err.Error())
@@ -26,6 +25,9 @@ func (b *Bridge) ConfigureManagementSession(ctx context.Context, id string, p br
 	requested, setting := p.Reasoning, "reasoning"
 	if p.Permissions != nil {
 		requested, setting = p.Permissions, "permissions"
+	}
+	if p.Model != nil {
+		requested, setting = p.Model, "model"
 	}
 	value := *requested
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
@@ -55,19 +57,37 @@ func (b *Bridge) ConfigureManagementSession(ctx context.Context, id string, p br
 		if setting == "permissions" {
 			option = s.permissionPolicy
 		}
-		if option == nil {
-			admission = configError("unsupported", "Copilot does not advertise this session setting")
-			return
-		}
 		found := false
-		for _, option := range option.Options {
-			found = found || option.Value == value
+		method := "session/set_config_option"
+		params := map[string]any{"sessionId": s.record.SessionID, "value": value}
+		if setting == "model" {
+			for _, m := range s.models {
+				found = found || m.Id == value
+			}
+			if s.modelConfigID == "" {
+				method = "session/set_model"
+				params = map[string]any{"sessionId": s.record.SessionID, "modelId": value}
+			} else {
+				params["configId"] = s.modelConfigID
+			}
+		} else {
+			if option == nil {
+				admission = configError("unsupported", "Copilot does not advertise this session setting")
+				return
+			}
+			params["configId"] = option.ID
+			for _, choice := range option.Options {
+				found = found || choice.Value == value
+			}
 		}
 		if !found {
 			admission = configError("invalid_config", "Value is not advertised for this session setting")
 			return
 		}
-		configID := option.ID
+		if setting == "model" && s.model == value {
+			result <- outcome{session: b.managed(s)}
+			return
+		}
 		s.configuring = true
 		job := func() {
 			out := outcome{}
@@ -87,7 +107,7 @@ func (b *Bridge) ConfigureManagementSession(ctx context.Context, id string, p br
 			call, cancel := context.WithTimeout(s.ctx, 30*time.Second)
 			defer cancel()
 			var updated sessionResult
-			err := s.client.CallAdmitted(call, ctx, "session/set_config_option", map[string]any{"sessionId": s.record.SessionID, "configId": configID, "value": value}, &updated)
+			err := s.client.CallAdmitted(call, ctx, method, params, &updated)
 			b.host.Do(func() {
 				if s.disposed || b.closing {
 					out.err = configError("unavailable", "Copilot session closed during configuration")
@@ -113,12 +133,17 @@ func (b *Bridge) ConfigureManagementSession(ctx context.Context, id string, p br
 					}
 					return
 				}
-				if updated.ConfigOptions != nil {
+				if setting == "model" && method == "session/set_model" && s.model != value {
+					s.model, s.reasoning, s.contextUsage = value, nil, nil
+					b.catalog(s, updated)
+				} else if updated.ConfigOptions != nil || updated.Models != nil {
 					b.catalog(s, updated)
 				}
 				current, _, known := reasoningState(s)
 				if setting == "permissions" {
 					current, _, known = selectState(s.permissionPolicy)
+				} else if setting == "model" {
+					current, known = s.model, s.model != ""
 				}
 				if !known || current != value {
 					out.err = configError("timeout", "Copilot did not confirm the requested setting; read session state before retrying")

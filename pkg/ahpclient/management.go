@@ -164,11 +164,11 @@ func (b *Backend) ConfigureInference(ctx context.Context, id, session string, pa
 				}
 				return model.Err("timeout", "Host response did not confirm permissions; reconcile before retrying")
 			}
-			if state.Model == nil || state.Model.ID == "" || state.Reasoning == nil {
+			if state.Model == nil || state.Model.ID == "" {
 				return model.Err("timeout", "Host response did not confirm configuration; reconcile before retrying")
 			}
 			modelOK := patch.Model == nil || *patch.Model == state.Model.ID
-			reasonOK := patch.Reasoning == nil || *patch.Reasoning == *state.Reasoning || *patch.Reasoning == "off" && *state.Reasoning == ""
+			reasonOK := patch.Reasoning == nil || state.Reasoning != nil && (*patch.Reasoning == *state.Reasoning || *patch.Reasoning == "off" && *state.Reasoning == "")
 			if modelOK && reasonOK {
 				return nil
 			}

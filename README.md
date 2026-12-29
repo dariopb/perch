@@ -33,6 +33,40 @@ This produces `bin/perch` (the AHP host with optional web UI) and
 Both build from this Go module. The UI assets are embedded; no Node.js,
 frontend build, sibling checkout, or build tags are needed to compile or run.
 
+### Use Perch from an ACP client
+
+Register the **same binary** as a custom stdio agent, using one entry per
+backend. For example, a local ACP client can launch:
+
+```sh
+perch acp --agent zot --endpoint ws://127.0.0.1:8765/ahp-bridge --token-file /path/to/token
+perch acp --agent copilot --endpoint ws://127.0.0.1:8765/ahp-bridge --token-file /path/to/token
+```
+
+Start the upstream host with `perch --agents zot,copilot --ahp-token-file
+/path/to/token`. The token file must be a private regular file. The adapter
+also accepts the normal Perch URL with `?tkn=...` via `--endpoint` or
+`PERCH_ACP_ENDPOINT` instead of a token file. It does not launch a new host,
+and its stdout carries ACP frames only. Both sides
+must see the same absolute project directories; use `--workspace-root` to
+restrict accepted `cwd` values. This restricts session selection, not the
+backend agent's filesystem permissions. For clients such as bb that probe the
+catalog from their own daemon directory, `--allow-model-probes` allows
+temporary, prompt-disabled probe sessions under the workspace root.
+
+The ACP client gets the backend's model catalog and advertised reasoning
+options, streaming output and tool approvals, and persistent session IDs for
+`session/load` or `session/resume`. `session/close` detaches; `session/delete`
+disposes the session. ACP-supplied MCP tools run through the adapter in the
+ACP client's environment and are registered as Perch client tools. The adapter
+lists MCP tools during session setup; it does not forward MCP prompts or
+resources. AHP-only controls such as chat queues, subagent views, and structured
+questions are not exposed by this adapter.
+
+The adapter reports per-turn token consumption and context usage when the
+backend supplies them. Zot also reports cumulative USD cost when accounting is
+complete. Copilot's billing units are not reported as dollars.
+
 ## Run the AHP host
 
 For zot, install a recent `zot` with `continuous serve` support. For Copilot,
@@ -143,6 +177,7 @@ TLS, logging, and persistence.
 | `--agent-name` | `zot` | Zot display name advertised to AHP clients |
 | `--listen` | saved loopback address | Address and port for HTTP/AHP (e.g. `192.168.1.166:8765`) |
 | `--no-token` | off | Disable the connection token for this run |
+| `--ahp-token-file` | unset | Use a private AHP token file instead of the saved connection token; omit it from startup logs |
 | `--web-ui` | off | Serve the browser UI at `/ui/` and its REST API at `/ui/api/v1` |
 | `--auth-token` | unset | Browser login token, supplied at runtime and never saved |
 | `--auth-token-file` | unset | Private file containing the browser login token |
@@ -211,9 +246,11 @@ Management snapshots also expose the running `reasoning` and the current model's
 An idle Copilot session accepts `PATCH /api/sessions/:id/config` with
 `{"reasoning":"<advertised-value>"}`. This calls ACP `session/set_config_option`
 without a prompt, waits for confirmed state and preserves the CLI's managed-policy
-checks. Active turns, pending queues and overlapping changes return **409**.
-Model/provider or combined model-and-reasoning management changes still return **501**:
-ACP does not provide an atomic update for them. Tool-filtering defaults remain CLI settings.
+checks. A separate `{"model":"<advertised-id>"}` patch switches models while idle
+and refreshes model-specific options. Active turns, pending queues and overlapping
+changes return **409**. Provider or combined model-and-reasoning changes return
+**501**: ACP does not provide an atomic update for them. Tool-filtering defaults
+remain CLI settings.
 
 Session-wide permission policy is exposed separately in
 `_meta["copilot.permissions"]` using the same `{value,schema}` shape. Only ACP's

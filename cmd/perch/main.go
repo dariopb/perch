@@ -21,6 +21,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/dariopb/perch/internal/acpagent"
 	"github.com/dariopb/perch/internal/agentrouter"
 	"github.com/dariopb/perch/internal/ahphost"
 	"github.com/dariopb/perch/internal/bridge"
@@ -126,6 +127,7 @@ type config struct {
 	copilot, defaultAgent                                         string
 	listen, logLevel, logFormat                                   string
 	structuredStartup                                             bool
+	ahpTokenFile                                                  string
 	web                                                           webhead.Options
 }
 
@@ -143,7 +145,8 @@ func command(zotArgs []string, serve func(context.Context, config) error) *cli.C
 	return &cli.Command{
 		Name: "perch", Usage: "Expose zot continuous and Copilot ACP sessions over the Agent Host Protocol", Version: version,
 		DisableSliceFlagSeparator: true,
-		UsageText:                 "perch [flags] [-- zot flags...]",
+		UsageText:                 "perch [flags] [-- zot flags...] | perch acp [flags]",
+		Commands:                  []*cli.Command{acpagent.Command(version)},
 		OnUsageError: func(context.Context, *cli.Command, error, bool) error {
 			return errors.New("invalid arguments; see --help")
 		},
@@ -152,6 +155,7 @@ func command(zotArgs []string, serve func(context.Context, config) error) *cli.C
 			&cli.StringFlag{Name: "agent-name", Value: "zot", Usage: "Agent display name advertised to AHP clients"},
 			&cli.StringFlag{Name: "listen", Usage: "HTTP/AHP listener address (defaults to the saved address)"},
 			&cli.BoolFlag{Name: "no-token", Usage: "Disable AHP connection authentication for this run"},
+			&cli.StringFlag{Name: "ahp-token-file", Usage: "Use a private token file instead of the saved AHP token"},
 			&cli.BoolFlag{Name: "web-ui", Usage: "Enable the authenticated browser UI and REST API at /ui"},
 			&cli.StringFlag{Name: "auth-token-file", Usage: "Private file containing the browser login token"},
 			&cli.StringFlag{Name: "auth-token", Usage: "Browser login token (not saved; prefer a file on shared machines)"},
@@ -183,6 +187,10 @@ func command(zotArgs []string, serve func(context.Context, config) error) *cli.C
 				cfg.agents = append(cfg.agents, strings.Split(value, ",")...)
 			}
 			cfg.copilot, cfg.defaultAgent = cmd.String("copilot"), cmd.String("default-agent")
+			cfg.ahpTokenFile = cmd.String("ahp-token-file")
+			if cfg.noToken && cfg.ahpTokenFile != "" {
+				return errors.New("--no-token and --ahp-token-file are mutually exclusive")
+			}
 			cfg.listen, cfg.logLevel, cfg.logFormat = cmd.String("listen"), cmd.String("log-level"), cmd.String("log-format")
 			cfg.structuredStartup = cmd.IsSet("log-format") && cfg.logFormat == "json"
 			if cmd.IsSet("listen") && cfg.listen == "" {
@@ -358,6 +366,12 @@ func runWithOutput(ctx context.Context, cfg config, stderr io.Writer) error {
 	if st.Token != nil && !cfg.noToken {
 		token = *st.Token
 	}
+	if cfg.ahpTokenFile != "" {
+		token, err = clientconfig.ReadTokenFile(cfg.ahpTokenFile)
+		if err != nil {
+			return err
+		}
+	}
 	var browserToken string
 	if cfg.web.Enabled {
 		if err := cfg.web.ValidateListen(addr); err != nil {
@@ -449,12 +463,14 @@ func runWithOutput(ctx context.Context, cfg config, stderr io.Writer) error {
 	serveErrors := make(chan error, 1)
 	go func() { serveErrors <- httpServer.Serve(ln) }()
 	url := "ws://" + ln.Addr().String() + ahpPath
-	if token != "" {
+	if token != "" && cfg.ahpTokenFile == "" {
 		url += "?tkn=" + token
 	}
 	fmt.Fprintf(stderr, "perch listening on %s\n", url)
 	fmt.Fprintf(stderr, "Management API: http://%s/api (same connection token; Bearer authentication recommended)\n", ln.Addr().String())
-	fmt.Fprintln(stderr, "In VS Code: Chat: Open Agents Window -> Agents: Add Remote Agent Host... -> paste the URL above.")
+	if cfg.ahpTokenFile == "" {
+		fmt.Fprintln(stderr, "In VS Code: Chat: Open Agents Window -> Agents: Add Remote Agent Host... -> paste the URL above.")
+	}
 	if endpoint == "" {
 		logger.Printf("managed mode: persistent sessions in %s; managed sessions own their agent processes", sessionsDir)
 	} else {

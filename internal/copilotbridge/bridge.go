@@ -58,6 +58,7 @@ type session struct {
 	image                          bool
 	model                          string
 	models                         []ahptypes.SessionModelInfo
+	modelConfigID                  string
 	reasoning                      *configOption
 	permissionPolicy               *configOption
 	contextUsage                   *contextUsage
