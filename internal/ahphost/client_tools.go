@@ -26,6 +26,9 @@ type toolService struct {
 	url       string
 	server    *http.Server
 	extension string
+	listed    [sha256.Size]byte
+	observed  bool
+	changed   chan struct{}
 }
 
 // ClientToolsEndpointLocked provides a private session-scoped MCP endpoint.
@@ -74,8 +77,19 @@ func (h *Host) ClientToolsEndpointLocked(session URI) (string, error) {
 			result = map[string]any{"protocolVersion": "2024-11-05", "capabilities": map[string]any{"tools": map[string]any{"listChanged": true}}, "serverInfo": map[string]string{"name": "ahp-client-tools", "version": "1"}}
 		case "ping":
 			result = map[string]any{}
-		case "tools/list":
-			h.Do(func() { result = map[string]any{"tools": h.clientToolDefinitionsLocked(session)} })
+		case "tools/list", "perch/tools/poll":
+			h.Do(func() {
+				tools := h.clientToolDefinitionsLocked(session)
+				result = map[string]any{"tools": tools}
+				if svc := h.toolServices[session]; svc != nil && req.Method == "tools/list" {
+					fingerprint := toolCatalogFingerprint(tools)
+					if !svc.observed || svc.listed != fingerprint {
+						svc.observed, svc.listed = true, fingerprint
+						close(svc.changed)
+						svc.changed = make(chan struct{})
+					}
+				}
+			})
 		case "tools/call":
 			var p struct {
 				Name      string          `json:"name"`
@@ -104,9 +118,39 @@ func (h *Host) ClientToolsEndpointLocked(session URI) (string, error) {
 		_ = json.NewEncoder(w).Encode(response)
 	})
 	url := "http://" + ln.Addr().String() + path
-	h.toolServices[session] = &toolService{url: url, server: server}
+	h.toolServices[session] = &toolService{url: url, server: server, changed: make(chan struct{})}
 	go func() { _ = server.Serve(ln) }()
 	return url, nil
+}
+
+func toolCatalogFingerprint(tools []map[string]any) [sha256.Size]byte {
+	raw, _ := json.Marshal(tools)
+	return sha256.Sum256(raw)
+}
+
+// WaitClientToolsCatalog lets an already-discovering native client refresh
+// after list_changed before the next prompt. Lazy and non-notifying clients
+// must still be allowed to start their prompt.
+func (h *Host) WaitClientToolsCatalog(ctx context.Context, session URI) {
+	ctx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
+	defer cancel()
+	for {
+		var wait <-chan struct{}
+		h.Do(func() {
+			svc := h.toolServices[session]
+			if svc != nil && svc.observed && svc.listed != toolCatalogFingerprint(h.clientToolDefinitionsLocked(session)) {
+				wait = svc.changed
+			}
+		})
+		if wait == nil {
+			return
+		}
+		select {
+		case <-wait:
+		case <-ctx.Done():
+			return
+		}
+	}
 }
 
 func toolAlias(client, name string) string {
@@ -365,6 +409,7 @@ func (h *Host) CloseClientToolsLocked(session URI) {
 	h.cancelClientToolsLocked(session, "", "")
 	for uri, s := range h.toolServices {
 		if session == "" || session == uri {
+			close(s.changed)
 			_ = s.server.Close()
 			if s.extension != "" {
 				_ = os.RemoveAll(s.extension)

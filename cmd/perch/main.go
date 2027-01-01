@@ -431,8 +431,10 @@ func runWithOutput(ctx context.Context, cfg config, stderr io.Writer) error {
 	if cfg.hasAgent("zot") {
 		backends["zot"] = bridge.New(h, bridge.Options{AgentName: cfg.agentName, SessionsDir: sessionsDir, AttachmentDir: filepath.Join(filepath.Dir(path), "attachments"), Zot: zopts, SequentialTools: cfg.sequentialTools, Endpoint: endpoint, EndpointToken: endpointToken, EndpointTokenFile: tokenFile, EndpointTLSCA: tlsCA, Conversation: cfg.conversation, Workspace: cfg.workspace, DefaultCWD: cwd, DefaultModel: state.Model, DefaultReasoning: reasoning, Logf: logger.Printf})
 	}
+	var copilotBackend *copilotbridge.Bridge
 	if cfg.hasAgent("copilot") {
-		backends["copilot"] = copilotbridge.New(h, copilotbridge.Options{ACP: copilotacp.Options{Binary: cfg.copilot, Args: cfg.copilotArgs}, DefaultCWD: cwd, SessionsDir: filepath.Join(sessionsDir, "copilot"), Logf: logger.Printf})
+		copilotBackend = copilotbridge.New(h, copilotbridge.Options{ACP: copilotacp.Options{Binary: cfg.copilot, Args: cfg.copilotArgs}, DefaultCWD: cwd, SessionsDir: filepath.Join(sessionsDir, "copilot"), Logf: logger.Printf})
+		backends["copilot"] = copilotBackend
 	}
 	b := agentrouter.New(h, backends, cfg.defaultProvider())
 	defer b.Shutdown()
@@ -480,25 +482,17 @@ func runWithOutput(ctx context.Context, cfg config, stderr io.Writer) error {
 	if err != nil {
 		return fmt.Errorf("restore sessions (saved data retained): %w", err)
 	}
-	if restored == 0 {
+	if restored == 0 && cfg.defaultProvider() == "zot" {
 		// The startup probe is temporary and cannot be used as a TUI endpoint.
 		var createErr error
 		h.Do(func() {
-			id := "initial"
-			if cfg.defaultProvider() == "copilot" {
-				id = "copilot-initial"
-			}
-			createErr = b.CreateSession(ahptypes.CreateSessionParams{Channel: ahphost.SessionURI(id)})
+			createErr = b.CreateSession(ahptypes.CreateSessionParams{Channel: ahphost.SessionURI("initial")})
 		})
 		if createErr != nil {
 			return fmt.Errorf("create initial session: %w", createErr)
 		}
-		if cfg.defaultProvider() == "zot" {
-			logger.Printf("initial session: open it in VS Code to share the TUI conversation; run the attachment command on this machine")
-		} else {
-			logger.Printf("initial session: open it in the AHP client (Copilot ACP; no live native TUI attachment)")
-		}
-	} else {
+		logger.Printf("initial session: open it in VS Code to share the TUI conversation; run the attachment command on this machine")
+	} else if restored > 0 {
 		if cfg.hasAgent("zot") {
 			logger.Printf("restored %d sessions; open them in VS Code or run their printed zot TUI attachment commands", restored)
 		} else {
@@ -507,7 +501,7 @@ func runWithOutput(ctx context.Context, cfg config, stderr io.Writer) error {
 	}
 	// ACP advertises its models after session/new, not initialize. Keep one
 	// normal persistent Copilot session available when enabling the backend.
-	if cfg.hasAgent("copilot") {
+	if copilotBackend != nil {
 		var createErr error
 		h.Do(func() {
 			for _, s := range b.ListSessions() {
@@ -516,7 +510,7 @@ func runWithOutput(ctx context.Context, cfg config, stderr io.Writer) error {
 				}
 			}
 			id := "copilot-initial"
-			for n := 2; h.SessionLocked(ahphost.SessionURI(id)) != nil; n++ {
+			for n := 2; h.SessionLocked(ahphost.SessionURI(id)) != nil || copilotBackend.HasSavedSessionLocked(id); n++ {
 				id = fmt.Sprintf("copilot-initial-%d", n)
 			}
 			provider := "copilot"
@@ -524,6 +518,9 @@ func runWithOutput(ctx context.Context, cfg config, stderr io.Writer) error {
 		})
 		if createErr != nil {
 			return fmt.Errorf("create Copilot startup session: %w", createErr)
+		}
+		if restored == 0 && cfg.defaultProvider() == "copilot" {
+			logger.Printf("initial session: open it in the AHP client (Copilot ACP; no live native TUI attachment)")
 		}
 	}
 	if ui != nil {

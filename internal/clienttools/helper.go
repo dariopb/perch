@@ -71,7 +71,7 @@ func Run(ctx context.Context, mode, url string, in io.Reader, out io.Writer) err
 					return
 				case <-tick.C:
 					poll, c := context.WithTimeout(ctx, 5*time.Second)
-					res, err := request(poll, url, rpc("tools/list", nil))
+					res, err := request(poll, url, rpc("perch/tools/poll", nil))
 					c()
 					if err != nil {
 						continue
@@ -137,6 +137,10 @@ func Run(ctx context.Context, mode, url string, in io.Reader, out io.Writer) err
 				}
 				pendingMu.Unlock()
 			}
+			continue
+		}
+		if method == "perch/tools/poll" {
+			send(map[string]any{"jsonrpc": "2.0", "id": frame["id"], "error": map[string]any{"code": -32601, "message": "Unsupported MCP method"}})
 			continue
 		}
 		call, callCancel := context.WithTimeout(ctx, 58*time.Second)

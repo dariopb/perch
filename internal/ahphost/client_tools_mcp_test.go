@@ -80,6 +80,20 @@ func TestMCPAdapterAnnouncesCatalogChanges(t *testing.T) {
 		t.Fatal(err)
 	}
 	_ = enc.Encode(map[string]any{"jsonrpc": "2.0", "method": "notifications/initialized"})
+	list := func() {
+		t.Helper()
+		_ = enc.Encode(map[string]any{"jsonrpc": "2.0", "id": "list", "method": "tools/list"})
+		for {
+			var reply struct{ ID string }
+			if err := dec.Decode(&reply); err != nil {
+				t.Fatal(err)
+			}
+			if reply.ID == "list" {
+				return
+			}
+		}
+	}
+	var refreshed chan struct{}
 	for i := 0; i < 2; i++ {
 		var changed struct {
 			Method string `json:"method"`
@@ -91,9 +105,26 @@ func TestMCPAdapterAnnouncesCatalogChanges(t *testing.T) {
 			t.Fatalf("missing changed event: %+v", changed)
 		}
 		if i == 0 {
+			list()
 			h.Do(func() {
 				h.DispatchLocked(session, toolAction("session/activeClientRemoved", map[string]any{"clientId": c.clientID}))
 			})
+			refreshed = make(chan struct{})
+			go func() {
+				h.WaitClientToolsCatalog(ctx, session)
+				close(refreshed)
+			}()
 		}
+	}
+	select {
+	case <-refreshed:
+		t.Fatal("helper polling was mistaken for native tools/list")
+	default:
+	}
+	list()
+	select {
+	case <-refreshed:
+	case <-time.After(300 * time.Millisecond):
+		t.Fatal("native tools/list did not release the wait")
 	}
 }

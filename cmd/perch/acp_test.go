@@ -37,6 +37,7 @@ func TestACPSubcommandBridgesPersistentCopilotSession(t *testing.T) {
 	})
 	httpMCP := httptest.NewServer(mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return server }, nil))
 	defer httpMCP.Close()
+	servers := []map[string]string{{"type": "http", "name": "fixture", "url": httpMCP.URL}}
 
 	start := func() *acpTestClient {
 		t.Helper()
@@ -72,7 +73,7 @@ func TestACPSubcommandBridgesPersistentCopilotSession(t *testing.T) {
 	adapter.prompt(probe, "must not run", "")
 	adapter.call("session/delete", map[string]any{"sessionId": probe}, nil)
 	host.request(http.MethodGet, "/sessions/"+probe, http.StatusNotFound, nil)
-	adapter.call("session/new", map[string]any{"cwd": dir, "mcpServers": []map[string]string{{"type": "http", "name": "fixture", "url": httpMCP.URL}}}, &setup)
+	adapter.call("session/new", map[string]any{"cwd": dir, "mcpServers": servers}, &setup)
 	id := setup.SessionID
 	if id == "" || len(setup.ConfigOptions) < 2 {
 		t.Fatalf("missing session or native options: %+v", setup)
@@ -93,6 +94,35 @@ func TestACPSubcommandBridgesPersistentCopilotSession(t *testing.T) {
 	if stop != "end_turn" || !strings.Contains(text, "sunny in Berlin") {
 		t.Fatalf("ACP -> AHP -> Copilot -> MCP round trip: %q (%s)", text, stop)
 	}
+	server.RemoveTools("weather")
+	mcp.AddTool(server, &mcp.Tool{Name: "forecast"}, func(_ context.Context, _ *mcp.CallToolRequest, req request) (*mcp.CallToolResult, any, error) {
+		return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: "rain in " + req.City}}}, nil, nil
+	})
+	text, _ = adapter.prompt(id, "client-tool", "")
+	if !strings.Contains(text, "rain in Berlin") {
+		t.Fatalf("same-size MCP catalog change was not applied: %q", text)
+	}
+	dynamicPrompt := func(id string, servers []map[string]string) string {
+		t.Helper()
+		adapter.text = ""
+		adapter.call("session/prompt", map[string]any{
+			"sessionId": id, "prompt": []map[string]string{{"type": "text", "text": "client-tool"}},
+			"_meta": map[string]any{"perch.dev/turn-mcp": map[string]any{"mcpServers": servers}},
+		}, nil)
+		return adapter.text
+	}
+	var unrelated struct{ SessionID string }
+	adapter.call("session/new", map[string]any{"cwd": dir, "mcpServers": []any{}}, &unrelated)
+	if text := dynamicPrompt(id, []map[string]string{}); !strings.Contains(text, `"tools":[]`) {
+		t.Fatalf("removed MCP tools were still exposed: %q", text)
+	}
+	if text := dynamicPrompt(id, servers); !strings.Contains(text, "rain in Berlin") {
+		t.Fatalf("MCP tools were not added back on the same session: %q", text)
+	}
+	if text, _ := adapter.prompt(unrelated.SessionID, "client-tool", ""); !strings.Contains(text, `"tools":[]`) {
+		t.Fatalf("MCP tools leaked to another session: %q", text)
+	}
+	adapter.call("session/delete", map[string]any{"sessionId": unrelated.SessionID}, nil)
 	text, stop = adapter.prompt(id, "permission execute", "session-allow")
 	if stop != "end_turn" || !strings.Contains(text, "selected:session-allow") || !strings.Contains(text, "model:other-model") {
 		t.Fatalf("model or approval choice did not reach Copilot: %q (%s)", text, stop)
@@ -118,9 +148,16 @@ func TestACPSubcommandBridgesPersistentCopilotSession(t *testing.T) {
 
 	adapter = start()
 	defer adapter.close()
+	adapter.call("session/resume", map[string]any{"sessionId": id, "cwd": dir, "mcpServers": servers}, &setup)
+	if setup.SessionID != id || adapter.text != "" {
+		t.Fatalf("resume changed identity or replayed history: %+v %q", setup, adapter.text)
+	}
 	adapter.call("session/load", map[string]any{"sessionId": id, "cwd": dir, "mcpServers": []any{}}, &setup)
 	if setup.SessionID != id || !strings.Contains(adapter.text, "sunny in Berlin") {
 		t.Fatalf("load did not restore identity or replay history: %+v %q", setup, adapter.text)
+	}
+	if text, _ := adapter.prompt(id, "client-tool", ""); !strings.Contains(text, `"tools":[]`) {
+		t.Fatalf("load did not remove prior tools on the same session: %q", text)
 	}
 	adapter.call("session/delete", map[string]any{"sessionId": id}, nil)
 	host.request(http.MethodGet, "/sessions/"+id, http.StatusNotFound, nil)

@@ -106,17 +106,13 @@ func (b *Bridge) RestoreSessions() (int, error) {
 		return 0, fmt.Errorf("unsupported Copilot registry version")
 	}
 	records := map[string]record{}
-	// Validate the entire registry and all workspaces before starting any process.
+	// Validate registry integrity before starting any process.
 	for _, r := range saved.Sessions {
 		if _, ok := ahphost.SessionID(ahphost.SessionURI(r.ID)); !ok || r.CreatedAt == "" || !filepath.IsAbs(r.CWD) {
 			return 0, fmt.Errorf("invalid Copilot session registry record")
 		}
 		if _, exists := records[r.ID]; exists {
 			return 0, fmt.Errorf("duplicate Copilot session identity")
-		}
-		info, err := os.Stat(r.CWD)
-		if err != nil || !info.IsDir() {
-			return 0, fmt.Errorf("saved Copilot working directory unavailable: %s", r.CWD)
 		}
 		records[r.ID] = r
 	}
@@ -125,9 +121,14 @@ func (b *Bridge) RestoreSessions() (int, error) {
 	b.host.Do(func() {
 		b.records = records
 		for _, r := range saved.Sessions {
+			info, err := os.Stat(r.CWD)
+			if err != nil || !info.IsDir() {
+				b.opts.Logf("skipping saved Copilot session %q: working directory unavailable: %s (saved data retained)", r.ID, r.CWD)
+				continue
+			}
 			b.restoring = &r
 			provider := Provider
-			err := b.CreateSession(ahptypes.CreateSessionParams{Channel: ahphost.SessionURI(r.ID), Provider: &provider, WorkingDirectories: []string{ahphost.PathToFileURI(r.CWD)}})
+			err = b.CreateSession(ahptypes.CreateSessionParams{Channel: ahphost.SessionURI(r.ID), Provider: &provider, WorkingDirectories: []string{ahphost.PathToFileURI(r.CWD)}})
 			b.restoring = nil
 			if err != nil {
 				restoreErr = err
@@ -137,4 +138,10 @@ func (b *Bridge) RestoreSessions() (int, error) {
 		}
 	})
 	return count, restoreErr
+}
+
+// HasSavedSessionLocked reports whether the Copilot registry reserves id.
+func (b *Bridge) HasSavedSessionLocked(id string) bool {
+	_, exists := b.records[id]
+	return exists
 }

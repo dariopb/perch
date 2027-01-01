@@ -54,6 +54,15 @@ backend agent's filesystem permissions. For clients such as bb that probe the
 catalog from their own daemon directory, `--allow-model-probes` allows
 temporary, prompt-disabled probe sessions under the workspace root.
 
+MCP tools supplied on ACP session setup are refreshed before each prompt.
+Clients that recognize `agentCapabilities._meta["perch.dev/turn-mcp"]` can
+send `_meta["perch.dev/turn-mcp"] = {"mcpServers": [...]}` on `session/prompt`
+to replace that session's MCP server list. An empty list removes the servers;
+omitting the extension keeps the current list. The remote backend session
+and conversation are unchanged. Set `--diagnostics-file` (or
+`PERCH_ACP_DIAGNOSTICS_FILE`) to capture session IDs, tool names, catalog
+fingerprints and instruction-block presence without prompt content or credentials.
+
 The ACP client gets the backend's model catalog and advertised reasoning
 options, streaming output and tool approvals, and persistent session IDs for
 `session/load` or `session/resume`. `session/close` detaches; `session/delete`

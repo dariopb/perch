@@ -139,6 +139,9 @@ func (b *Bridge) CreateSession(p ahptypes.CreateSessionParams) error {
 	if !ok {
 		return ahphost.Errorf(ahptypes.ErrorCodeInvalidParams, "Invalid session URI")
 	}
+	if b.restoring == nil && b.HasSavedSessionLocked(id) {
+		return ahphost.Errorf(ahptypes.ErrorCodeInvalidParams, "Session already exists in the Copilot registry")
+	}
 	if p.Provider != nil && *p.Provider != "" && *p.Provider != Provider {
 		return ahphost.Errorf(ahptypes.ErrorCodeProviderNotFound, "Unknown provider")
 	}
@@ -494,6 +497,7 @@ func (b *Bridge) begin(s *session, id string, msg ahptypes.Message) {
 			StopReason string `json:"stopReason"`
 		}
 		if err == nil {
+			b.host.WaitClientToolsCatalog(admission, s.uri)
 			err = s.client.CallAdmitted(s.ctx, admission, "session/prompt", map[string]any{"sessionId": s.record.SessionID, "prompt": blocks}, &result)
 		}
 		for {

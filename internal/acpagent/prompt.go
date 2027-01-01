@@ -78,7 +78,7 @@ type block struct {
 	Resource                              *struct{ URI, Text, Blob, MIMEType string }
 }
 
-func message(blocks []block) (ahptypes.Message, error) {
+func message(blocks []block, attachmentRoot string) (ahptypes.Message, error) {
 	msg := ahptypes.Message{Origin: ahptypes.MessageOrigin{Kind: ahptypes.MessageKindUser}}
 	var text []string
 	total := 0
@@ -87,16 +87,29 @@ func message(blocks []block) (ahptypes.Message, error) {
 			text = append(text, b.Text)
 			continue
 		}
+		if len(msg.Attachments) >= 32 {
+			return msg, invalid("Too many attachments")
+		}
 		var a ahptypes.MessageAttachment
 		mime, data, label := b.MIMEType, b.Data, b.Name
 		switch b.Type {
 		case "resource_link":
 			u, err := url.Parse(b.URI)
-			if err != nil || u.Scheme != "file" || u.Host != "" || u.RawQuery != "" || u.Fragment != "" {
+			filename, pathErr := ahphost.FileURIToPath(b.URI)
+			if err != nil || u.Scheme != "file" || u.Host != "" || pathErr != nil {
 				return msg, invalid("Only local file links are supported")
 			}
 			if label == "" {
 				label = path.Base(u.Path)
+			}
+			embedded, err := clientAttachment(attachmentRoot, filename, label, (16<<20)-total)
+			if err != nil {
+				return msg, err
+			}
+			if embedded != nil {
+				total += len(embedded.Data)
+				a.Value = embedded
+				break
 			}
 			a.Value = &ahptypes.MessageResourceAttachment{Type: ahptypes.MessageAttachmentKindResource, Label: label, Uri: b.URI}
 		case "resource", "image":
@@ -115,7 +128,7 @@ func message(blocks []block) (ahptypes.Message, error) {
 				return msg, invalid("Image must include an image MIME type")
 			}
 			total += len(data)
-			if total > 16<<20 || len(msg.Attachments) >= 32 || mime == "" {
+			if total > 16<<20 || mime == "" {
 				return msg, invalid("Attachment size, count, or media type is not supported")
 			}
 			if _, err := base64.StdEncoding.DecodeString(data); err != nil {
@@ -129,9 +142,6 @@ func message(blocks []block) (ahptypes.Message, error) {
 			return msg, invalid("Unsupported prompt content type")
 		}
 		msg.Attachments = append(msg.Attachments, a)
-		if len(msg.Attachments) > 32 {
-			return msg, invalid("Too many attachments")
-		}
 	}
 	msg.Text = strings.Join(text, "\n")
 	if strings.TrimSpace(msg.Text) == "" && len(msg.Attachments) == 0 {
@@ -140,16 +150,30 @@ func message(blocks []block) (ahptypes.Message, error) {
 	return msg, nil
 }
 
+// turnMCP is an opt-in ACP extension. An explicit empty list removes the
+// prior catalog; absence keeps the session's current MCP connections.
+type turnMCP struct {
+	MCPServers []mcpServer
+}
+
 func (s *server) startPrompt(p packet) {
 	var in struct {
 		SessionID string
 		Prompt    []block
+		Meta      struct {
+			Tools *turnMCP `json:"perch.dev/turn-mcp"`
+		} `json:"_meta"`
 	}
 	if !s.initialized || json.Unmarshal(p.Params, &in) != nil {
 		s.reply(p.ID, nil, invalid("Invalid prompt"))
 		return
 	}
-	msg, err := message(in.Prompt)
+	if in.Meta.Tools != nil && in.Meta.Tools.MCPServers == nil {
+		s.reply(p.ID, nil, invalid("Turn MCP configuration must contain a server list"))
+		return
+	}
+	instructions := len(in.Prompt) > 0 && in.Prompt[0].Type == "text" && strings.HasPrefix(in.Prompt[0].Text, "<system_instructions>\n")
+	msg, err := message(in.Prompt, s.clientAttachmentRoot)
 	if err != nil {
 		s.reply(p.ID, nil, err)
 		return
@@ -165,8 +189,9 @@ func (s *server) startPrompt(p packet) {
 	t := &turn{id: model.NewID(), ctx: ctx, cancel: cancel}
 	a.turn = t
 	s.mu.Unlock()
+	s.trace("session/prompt", a.id, object{"instructionBlock": instructions, "mcpSnapshot": in.Meta.Tools != nil})
 	go func() {
-		result, err := s.prompt(a, t, msg)
+		result, err := s.prompt(a, t, msg, in.Meta.Tools)
 		cancel()
 		s.mu.Lock()
 		a.turn = nil
@@ -175,12 +200,18 @@ func (s *server) startPrompt(p packet) {
 	}()
 }
 
-func (s *server) prompt(a *session, t *turn, msg ahptypes.Message) (object, error) {
+func (s *server) prompt(a *session, t *turn, msg ahptypes.Message, config *turnMCP) (object, error) {
 	ctx := s.ctx
 	if t.ctx.Err() != nil {
 		return object{"stopReason": "cancelled"}, nil
 	}
-	if err := s.ensureTools(ctx, a); err != nil {
+	refresh, cancel := context.WithTimeout(t.ctx, 20*time.Second)
+	err := s.refreshTools(refresh, a, config)
+	cancel()
+	if t.ctx.Err() != nil {
+		return object{"stopReason": "cancelled"}, nil
+	}
+	if err != nil {
 		return nil, err
 	}
 	before, err := s.backend.Chat(ctx, hostID, a.chat)

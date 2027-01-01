@@ -201,6 +201,55 @@ func TestACPWorkingDirectoriesStreamingModelsAndPersistence(t *testing.T) {
 		t.Fatal("disposed session visible")
 	}
 }
+func TestRestoreSkipsUnavailableWorkspaceAndKeepsRecord(t *testing.T) {
+	root := t.TempDir()
+	workspace := filepath.Join(root, "workspace")
+	if err := os.Mkdir(workspace, 0700); err != nil {
+		t.Fatal(err)
+	}
+	opts := Options{
+		ACP:         copilotacp.Options{Binary: fake(t), Env: []string{"FAKE_ACP_STORE=" + filepath.Join(root, "history.json")}},
+		DefaultCWD:  root,
+		SessionsDir: filepath.Join(root, "registry"),
+	}
+	b, h, c := setup(t, opts)
+	const missingID = "copilot-initial"
+	create(t, b, h, c, missingID, workspace)
+	create(t, b, h, c, "healthy", root)
+	b.Shutdown()
+	if err := os.Remove(workspace); err != nil {
+		t.Fatal(err)
+	}
+
+	b, h, c = setup(t, opts)
+	if n, err := b.RestoreSessions(); err != nil || n != 1 {
+		t.Fatalf("restored %d sessions, want 1: %v", n, err)
+	}
+	wait(t, h, func() bool { return b.sessions[ahphost.SessionURI("healthy")].ready })
+	h.Do(func() {
+		if h.SessionLocked(ahphost.SessionURI(missingID)) != nil {
+			t.Error("session with unavailable workspace was published")
+		}
+		if err := b.CreateSession(ahptypes.CreateSessionParams{Channel: ahphost.SessionURI(missingID)}); err == nil {
+			t.Error("new session could overwrite retained record")
+		}
+	})
+	create(t, b, h, c, "new", root)
+	b.Shutdown()
+	if err := os.Mkdir(workspace, 0700); err != nil {
+		t.Fatal(err)
+	}
+
+	b, h, _ = setup(t, opts)
+	if n, err := b.RestoreSessions(); err != nil || n != 3 {
+		t.Fatalf("restored %d sessions, want 3: %v", n, err)
+	}
+	wait(t, h, func() bool {
+		s := b.sessions[ahphost.SessionURI(missingID)]
+		return s != nil && s.ready && s.record.CWD == workspace
+	})
+}
+
 func mustJSON(v any) string { b, _ := json.Marshal(v); return string(b) }
 func TestStreamingPublishesMetadataOnlyWhenChanged(t *testing.T) {
 	updates := 0

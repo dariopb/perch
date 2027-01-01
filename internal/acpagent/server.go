@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net/url"
+	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -48,6 +49,8 @@ func Command(version string) *cli.Command {
 			&cli.StringFlag{Name: "token-file", Sources: cli.EnvVars("PERCH_ACP_TOKEN_FILE")},
 			&cli.StringFlag{Name: "agent", Value: "zot", Usage: "Perch backend: zot or copilot"},
 			&cli.StringFlag{Name: "workspace-root", Sources: cli.EnvVars("PERCH_ACP_WORKSPACE_ROOT"), Usage: "Require working directories to be inside this shared path"},
+			&cli.StringFlag{Name: "bb-thread-storage", Sources: cli.EnvVars("PERCH_ACP_BB_THREAD_STORAGE"), Usage: "Embed UTF-8 file links from bb's per-thread Attachments directories"},
+			&cli.StringFlag{Name: "diagnostics-file", Sources: cli.EnvVars("PERCH_ACP_DIAGNOSTICS_FILE"), Usage: "Append ACP session and MCP catalog diagnostics (no prompt or connection secrets)"},
 			&cli.BoolFlag{Name: "allow-model-probes", Usage: "Allow read-only catalog probes from outside the workspace"},
 		},
 		Action: func(ctx context.Context, c *cli.Command) error {
@@ -71,6 +74,16 @@ func Command(version string) *cli.Command {
 			if c.Bool("allow-model-probes") && root == "" {
 				return errors.New("--allow-model-probes requires --workspace-root")
 			}
+			attachments := c.String("bb-thread-storage")
+			if attachments != "" {
+				if !filepath.IsAbs(attachments) {
+					return errors.New("client attachment root must be absolute")
+				}
+				attachments = filepath.Clean(attachments)
+				if filepath.Dir(attachments) == attachments {
+					return errors.New("client attachment root must be an upload directory, not the filesystem root")
+				}
+			}
 			if path := c.String("token-file"); path != "" {
 				if token != "" {
 					return errors.New("use either URL token or --token-file, not both")
@@ -80,7 +93,15 @@ func Command(version string) *cli.Command {
 					return err
 				}
 			}
-			return serve(ctx, c.Reader, c.Writer, endpoint, token, agent, root, version, c.Bool("allow-model-probes"))
+			var diagnostics *os.File
+			if path := c.String("diagnostics-file"); path != "" {
+				diagnostics, err = os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0600)
+				if err != nil {
+					return errors.New("Could not open ACP diagnostics file")
+				}
+				defer diagnostics.Close()
+			}
+			return serve(ctx, c.Reader, c.Writer, endpoint, token, agent, root, version, attachments, diagnostics, c.Bool("allow-model-probes"))
 		},
 	}
 }
@@ -108,6 +129,8 @@ type server struct {
 	mu                                       sync.Mutex
 	backend                                  *ahpclient.Backend
 	endpoint, token, provider, root, version string
+	clientAttachmentRoot                     string
+	diagnostics                              *os.File
 	initialized                              bool
 	allowProbes, clientFS                    bool
 	clientID                                 string
@@ -117,17 +140,17 @@ type server struct {
 }
 
 type session struct {
-	id, uri, chat string
-	probe         bool
-	turn          *turn
-	tools         *clientTools
+	id, uri, chat, cwd string
+	probe              bool
+	turn               *turn
+	tools              *clientTools
 }
 
-func serve(ctx context.Context, in io.Reader, out io.Writer, endpoint, token, provider, root, version string, allowProbes bool) error {
+func serve(ctx context.Context, in io.Reader, out io.Writer, endpoint, token, provider, root, version, attachments string, diagnostics *os.File, allowProbes bool) error {
 	ctx, cancel := context.WithCancel(ctx)
 	s := &server{ctx: ctx, out: json.NewEncoder(out), endpoint: endpoint, token: token, provider: provider, root: root, version: version,
 		backend: ahpclient.New(ahpclient.Options{DisableProxy: true}), sessions: map[string]*session{}, replies: map[string]chan packet{}, changed: make(chan struct{}, 1),
-		allowProbes: allowProbes}
+		allowProbes: allowProbes, clientAttachmentRoot: attachments, diagnostics: diagnostics}
 	defer func() {
 		s.mu.Lock()
 		sessions := s.sessions
@@ -242,10 +265,12 @@ func (s *server) handle(p packet) (any, error) {
 			return nil, invalid("Unsupported ACP protocol version")
 		}
 		s.initialized = true
+		s.trace("initialize", "", object{"protocolVersion": in.ProtocolVersion})
 		s.clientFS = in.ClientCapabilities.FS.ReadTextFile || in.ClientCapabilities.FS.WriteTextFile
 		return object{"protocolVersion": 1, "agentInfo": object{"name": "perch-" + s.provider, "title": "Perch (" + s.provider + ")", "version": s.version},
 			"authMethods": []any{}, "agentCapabilities": object{"loadSession": true, "promptCapabilities": object{"image": true, "embeddedContext": true},
-				"mcpCapabilities": object{"http": true, "sse": true}, "sessionCapabilities": object{"resume": object{}, "close": object{}, "delete": object{}}}}, nil
+				"mcpCapabilities": object{"http": true, "sse": true}, "sessionCapabilities": object{"resume": object{}, "close": object{}, "delete": object{}},
+				"_meta": object{"perch.dev/turn-mcp": true}}}, nil
 	}
 	if !s.initialized {
 		return nil, invalid("Initialize ACP first")
@@ -301,12 +326,17 @@ func (s *server) setup(p packet) (any, error) {
 	} else if !sessionID.MatchString(id) {
 		return nil, invalid("Unknown Perch ACP session")
 	}
+	names := make([]string, 0, len(in.MCPServers))
+	for _, entry := range in.MCPServers {
+		names = append(names, entry.Name)
+	}
+	s.trace(p.Method, id, object{"mcpServers": names})
 	ctx, cancel := context.WithTimeout(s.ctx, 25*time.Second)
 	defer cancel()
 	if err := s.connect(); err != nil {
 		return nil, err
 	}
-	a := &session{id: id, uri: "ahp-session:/" + id, probe: probe}
+	a := &session{id: id, uri: "ahp-session:/" + id, cwd: cwd, probe: probe}
 	dir := ahphost.PathToFileURI(cwd)
 	if fresh {
 		if err := s.backend.Request(ctx, hostID, "createSession", ahptypes.CreateSessionParams{
@@ -359,15 +389,16 @@ func (s *server) setup(p packet) (any, error) {
 		return nil, invalid("Session has an active prompt")
 	}
 	s.mu.Unlock()
-	if old != nil {
-		old.tools.close()
-	}
-	if a.tools, err = s.registerTools(ctx, cwd, in.MCPServers); err != nil {
+	if a.tools, err = s.registerTools(ctx, a, nil, in.MCPServers); err != nil {
 		return nil, err
 	}
+	s.traceTools("mcp/setup", id, a.tools.defs)
 	s.mu.Lock()
 	s.sessions[id] = a
 	s.mu.Unlock()
+	if old != nil {
+		old.tools.close()
+	}
 	if p.Method == "session/load" {
 		for _, t := range chat.Turns {
 			s.replayMessage(id, t.Message)
@@ -412,7 +443,7 @@ func (s *server) sessionCommand(id, method string) error {
 		if err := s.dispose(ctx, a); err != nil {
 			return err
 		}
-	} else if len(a.tools.defs) > 0 {
+	} else {
 		ctx, cancel := context.WithTimeout(s.ctx, 5*time.Second)
 		defer cancel()
 		s.mu.Lock()

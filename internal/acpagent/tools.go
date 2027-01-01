@@ -10,7 +10,9 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
+	"reflect"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -33,16 +35,24 @@ type mcpTool struct {
 	name    string
 }
 
+type mcpConnection struct {
+	config  mcpServer
+	session *mcp.ClientSession
+}
+
 type clientTools struct {
 	mu       sync.Mutex
-	sessions []*mcp.ClientSession
+	sessions []mcpConnection
 	tools    map[string]mcpTool
 	defs     []ahptypes.ToolDefinition
+	id       string
 	pending  map[string]context.CancelFunc
 	closed   bool
 }
 
-func (t *clientTools) close() {
+func (t *clientTools) close() { t.retire(nil) }
+
+func (t *clientTools) retire(keep []mcpConnection) {
 	if t == nil {
 		return
 	}
@@ -53,7 +63,9 @@ func (t *clientTools) close() {
 	}
 	t.mu.Unlock()
 	for _, cs := range t.sessions {
-		_ = cs.Close()
+		if !slices.ContainsFunc(keep, func(next mcpConnection) bool { return cs.session == next.session }) {
+			_ = cs.session.Close()
+		}
 	}
 }
 
@@ -112,28 +124,49 @@ func (m mcpServer) transport(cwd string) (mcp.Transport, error) {
 
 var invalidToolName = regexp.MustCompile(`[^A-Za-z0-9_-]`)
 
-func (s *server) registerTools(ctx context.Context, cwd string, servers []mcpServer) (*clientTools, error) {
+func (s *server) registerTools(ctx context.Context, a *session, previous *clientTools, servers []mcpServer) (*clientTools, error) {
 	if len(servers) > 32 {
 		return nil, invalid("Too many MCP servers")
 	}
-	t := &clientTools{tools: map[string]mcpTool{}, pending: map[string]context.CancelFunc{}}
+	t := &clientTools{id: a.id, tools: map[string]mcpTool{}, pending: map[string]context.CancelFunc{}}
 	ok := false
+	var opened []*mcp.ClientSession
 	defer func() {
 		if !ok {
-			t.close()
+			for _, cs := range opened {
+				_ = cs.Close()
+			}
 		}
 	}()
+	reused := map[*mcp.ClientSession]bool{}
 	for _, entry := range servers {
-		transport, err := entry.transport(cwd)
-		if err != nil {
-			return nil, err
+		var cs *mcp.ClientSession
+		if previous != nil {
+			for _, old := range previous.sessions {
+				if !reused[old.session] && reflect.DeepEqual(old.config, entry) {
+					cs = old.session
+					reused[cs] = true
+					break
+				}
+			}
 		}
-		client := mcp.NewClient(&mcp.Implementation{Name: "perch-acp", Version: s.version}, nil)
-		cs, err := client.Connect(ctx, transport, nil)
-		if err != nil {
-			return nil, errors.New("Could not connect to an ACP-supplied MCP server")
+		if cs == nil {
+			transport, err := entry.transport(a.cwd)
+			if err != nil {
+				return nil, err
+			}
+			client := mcp.NewClient(&mcp.Implementation{Name: "perch-acp", Version: s.version}, &mcp.ClientOptions{
+				ToolListChangedHandler: func(context.Context, *mcp.ToolListChangedRequest) {
+					s.trace("mcp/list_changed", a.id, object{"mcpServer": entry.Name})
+				},
+			})
+			cs, err = client.Connect(ctx, transport, nil)
+			if err != nil {
+				return nil, errors.New("Could not connect to an ACP-supplied MCP server")
+			}
+			opened = append(opened, cs)
 		}
-		t.sessions = append(t.sessions, cs)
+		t.sessions = append(t.sessions, mcpConnection{entry, cs})
 		if cs.InitializeResult().Capabilities.Tools == nil {
 			continue
 		}
@@ -164,14 +197,41 @@ func (s *server) registerTools(ctx context.Context, cwd string, servers []mcpSer
 			t.tools[name] = mcpTool{cs, tool.Name}
 		}
 	}
+	slices.SortFunc(t.defs, func(a, b ahptypes.ToolDefinition) int { return strings.Compare(a.Name, b.Name) })
 	ok = true
 	return t, nil
 }
 
-func (s *server) ensureTools(ctx context.Context, a *session) error {
-	if len(a.tools.defs) == 0 {
-		return nil
+func (s *server) refreshTools(ctx context.Context, a *session, config *turnMCP) error {
+	s.mu.Lock()
+	old := a.tools
+	s.mu.Unlock()
+	var servers []mcpServer
+	if config != nil {
+		servers = config.MCPServers
+	} else {
+		for _, entry := range old.sessions {
+			servers = append(servers, entry.config)
+		}
 	}
+	next, err := s.registerTools(ctx, a, old, servers)
+	if err != nil {
+		return err
+	}
+	s.mu.Lock()
+	if s.sessions[a.id] != a {
+		s.mu.Unlock()
+		next.retire(old.sessions)
+		return context.Canceled
+	}
+	a.tools = next
+	s.mu.Unlock()
+	old.retire(next.sessions)
+	s.traceTools("mcp/refresh", a.id, next.defs)
+	return s.ensureTools(ctx, a, next.defs)
+}
+
+func (s *server) ensureTools(ctx context.Context, a *session, defs []ahptypes.ToolDefinition) error {
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	s.mu.Lock()
@@ -182,22 +242,31 @@ func (s *server) ensureTools(ctx context.Context, a *session) error {
 	}
 	registered := func(st *ahptypes.SessionState) bool {
 		for _, active := range st.ActiveClients {
-			if active.ClientId == client && len(active.Tools) == len(a.tools.defs) {
-				return true
+			if active.ClientId == client {
+				return len(defs) != 0 && slices.EqualFunc(active.Tools, defs, func(a, b ahptypes.ToolDefinition) bool {
+					return reflect.DeepEqual(a, b)
+				})
 			}
 		}
-		return false
+		return len(defs) == 0
 	}
 	st, err := s.backend.Session(ctx, hostID, a.uri)
 	if err != nil || registered(st) {
 		return err
 	}
-	if err := s.dispatch(ctx, a.uri, object{"type": "session/activeClientSet", "activeClient": ahptypes.SessionActiveClient{ClientId: client, Tools: a.tools.defs}}); err != nil {
+	action := object{"type": "session/activeClientRemoved", "clientId": client}
+	if len(defs) != 0 {
+		action = object{"type": "session/activeClientSet", "activeClient": ahptypes.SessionActiveClient{ClientId: client, Tools: defs}}
+	}
+	if err := s.dispatch(ctx, a.uri, action); err != nil {
 		return err
 	}
 	for wait(ctx, s.changed) == nil {
 		st, err := s.backend.Session(ctx, hostID, a.uri)
 		if err != nil || registered(st) {
+			if err == nil {
+				s.traceTools("mcp/publish", a.id, defs)
+			}
 			return err
 		}
 	}
@@ -210,15 +279,18 @@ func (s *server) handleToolUpdate(u service.Update) {
 	}
 	s.mu.Lock()
 	a := s.sessions[strings.TrimPrefix(u.URI, "ahp-session:/")]
+	var t *clientTools
+	if a != nil {
+		t = a.tools
+	}
 	s.mu.Unlock()
-	if a == nil || a.tools == nil || len(a.tools.defs) == 0 {
+	if t == nil || len(t.defs) == 0 {
 		return
 	}
 	var st ahptypes.SessionState
 	if json.Unmarshal(u.State, &st) != nil {
 		return
 	}
-	t := a.tools
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if t.closed {
@@ -250,6 +322,7 @@ func (s *server) handleToolUpdate(u service.Update) {
 
 func (s *server) executeTool(ctx context.Context, tools *clientTools, call *ahptypes.SessionToolClientExecutionRequest) {
 	tool, found := tools.tools[call.ToolCall.ToolName]
+	s.trace("mcp/call", tools.id, object{"tool": call.ToolCall.ToolName, "registered": found})
 	result := object{"success": false, "pastTenseMessage": "MCP tool failed", "content": []object{{"type": "text", "text": "MCP tool or input unavailable"}}}
 	if found && call.ToolCall.ToolInput != nil && call.ToolCall.ToolInput.Inline != nil {
 		var args map[string]json.RawMessage
